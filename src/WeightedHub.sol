@@ -22,8 +22,8 @@ import {IRebalanceExecutor} from "./interfaces/IRebalanceExecutor.sol";
 
 /// @title WeightedHub
 /// @notice An index token fully backed by its components. The components and their weights are fixed at creation.
-///         The index rebalances back toward those weights through an auction that reads no price. See
-///         {IWeightedHub}.
+///         The index rebalances back toward those weights through an auction judged on units, under prices the
+///         factory's owner or guardian posts with each start, which can only refuse a fill. See {IWeightedHub}.
 /// @dev Deployment
 ///      - {WeightedIndexFactory} deploys each index as an EIP-1167 clone of one implementation.
 ///      - The factory's constructor deploys the implementation, so `FACTORY` and `MATH` can be immutables.
@@ -32,6 +32,9 @@ import {IRebalanceExecutor} from "./interfaces/IRebalanceExecutor.sol";
 ///        a clone. Every function that mints, burns, pays a claim or changes a rebalance shares it.
 ///      - Only an initialized clone can issue, redeem or rebalance. The implementation, or a clone deployed outside
 ///        the factory, has no components and would mint unbacked shares.
+///      - A creation may carry the index's first issue: the initializer then issues to the creator's recipient, under
+///        the guard, pulling the basket from the creator. It is the same issue as any other, with one difference:
+///        the payer is the account the factory names, since the factory is the caller.
 ///
 ///      Invariant, for every component i, with units_i as recorded and `scale` the streaming fee's factor (1e18 = one):
 ///          token_i.balanceOf(index) >= floor(totalSupply * units_i * scale / 1e36) + totalClaims[token_i]
@@ -43,9 +46,12 @@ import {IRebalanceExecutor} from "./interfaces/IRebalanceExecutor.sol";
 ///        attack.
 ///
 ///      Prices
-///      - There are none. No function reads a price, a feed or a pool. Issue, redeem and claims are in kind, and a
-///        rebalance is judged on units alone (below). So no feed can block an exit, misprice a mint or set the terms of
-///        a rebalance, and nobody's keys stand between the holders and their coins.
+///      - Issue, redeem and claims read none: they are in kind. So no price can block an exit or misprice a mint, and
+///        nobody's keys stand between the holders and their coins.
+///      - No contract reads a feed. A rebalance is judged on units (below), and then against the quote the factory's
+///        owner or guardian posts with its start: a fill must bring in, at the quote's prices, at least what it takes
+///        out less the quote's tolerance. Every start carries one, and only those two roles start. A quote that is
+///        wrong, stale or hostile can stop a fill, never pass one the units refuse.
 ///
 ///      Fees
 ///      - An index charges its creator's rate plus the platform's, both fixed at creation, on every issue and redeem.
@@ -56,30 +62,34 @@ import {IRebalanceExecutor} from "./interfaces/IRebalanceExecutor.sol";
 ///        cannot hold shares is replaced: the platform's part goes to the creator, and the creator's to the call's
 ///        `to`. So no recipient can block a mint or an exit.
 ///      - A referrer named at mint takes the referral share of the platform's part.
-///      - A gated index issues only to recipients the factory allows, until its creator opens it.
+///      - A gated index issues only to recipients the factory allows, until its creator opens it. And no index
+///        issues while the factory's owner or guardian has paused minting, on it or on every index. Only an issue
+///        asks: a redeem, a claim and a rebalance never read the gate or the pause.
 ///
 ///      Rebalancing
-///      - Once the index's rebalance interval has passed, anyone can start a rebalance. After REBALANCE_DELAY of
-///        notice, an auction runs for AUCTION_DURATION.
+///      - Only the factory's owner or guardian starts a rebalance, and each start posts a quote: first once the
+///        index's rebalance interval has passed since its creation, then MIN_REBALANCE_INTERVAL after each fill.
+///        After REBALANCE_DELAY of notice, an auction runs for AUCTION_DURATION, and any contract may fill it.
 ///      - The executor names every component's new units. The index asks no price. It accepts the fill when each leg
 ///        stays inside its unit caps and the weighted gain, `Σ w · L(Δunits / units)`, is at or above the auction's
 ///        bar. `L` is a lower bound of the logarithm, so an accepted fill never lowers the weighted product of the
 ///        units ({IWeightedMath}).
 ///      - That product is what a constant-weight pool keeps. So whatever the coins are worth, a fill cannot take more
 ///        than the index's distance from its weights at the market's prices allows, and nothing when it is on them.
-///      - The bar starts at the math's BAR_MAX and halves every BAR_HALF_LIFE. Executors compete to clear it first,
-///        and the fill that clears the highest bar is the one that puts the index on its weights at the market's
-///        prices. A lone executor at the auction's end keeps the whole distance; competition is what returns it to the
-///        holders.
+///      - The bar starts at the math's BAR_MAX and halves every BAR_HALF_LIFE. Executors compete to clear it first.
+///        Among fills worth the same at the market's prices, the one that clears the highest bar is close to the one
+///        that puts the index on its weights, not exactly it: `L` runs under the logarithm, more so on a leg that
+///        grows much, so a fill a little short of the weights can score a little more (CA-S07). On units alone a lone
+///        executor at the auction's end would keep the whole distance. The quote bounds what it keeps by the quote's
+///        tolerance of what it trades, counted at the quote's prices, and competition, filling earlier at a higher
+///        bar, returns the rest.
 ///      - The caps do not depend on what anything is worth. One fill sends out at most MAX_TURNOVER of each
 ///        component's own units and adds at most the math's MAX_GROWTH of them (V5-M2, RX-15).
 ///      - A fill that changes nothing has no gain, so none can restart the rebalance interval for free (V5-L2). An
 ///        index with less than one whole share does not rebalance.
-///      - A fill with a keep mask restarts only MIN_REBALANCE_INTERVAL. A sliver the owner or guardian fills behind a
-///        mask cannot hold the index off for its whole interval, and a keep can be renewed a week later (XS-3).
-///      - Any other fill restarts the whole interval, for everyone, however little it trades, and the least a fill
-///        can give at an auction's last second is about 4.8e-7. So where nothing else filled, or could fill (a
-///        component paused, or a quote that refuses every trade worth making), a sliver uses the interval up.
+///      - A fill restarts only MIN_REBALANCE_INTERVAL, however much or little it traded, with a keep mask or without.
+///        The least a fill can give at an auction's last second is about 4.8e-7, so a sliver could otherwise hold an
+///        index off its weights for its whole interval (RW-3), and a keep can be renewed a week on (XS-3).
 ///      - Transfer amounts come from supply and units alone. The settlement stands only if the invariant holds with
 ///        the new units, and the whole of `amountsIn` arrived on top of what the index held.
 contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable, ReentrancyGuard, IWeightedHub {
@@ -87,7 +97,7 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
 
     uint256 public constant SHARE_UNIT = 1e18;
     uint256 public constant MIN_COMPONENTS = 2;
-    uint256 public constant MAX_COMPONENTS = 100;
+    uint256 public constant MAX_COMPONENTS = 200;
     uint256 public constant TOTAL_WEIGHT = 1e4;
     uint256 private constant MAX_FEE_BPS = 125;
     uint256 private constant MAX_STREAMING_BPS = 600;
@@ -127,9 +137,6 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
     uint128 private _scale;
     /// @dev When the streaming fee was last accrued, including accruals that owed nothing.
     uint40 private _lastAccrual;
-    /// @dev Whether the last settlement had a keep mask. If so, the next rebalance may start MIN_REBALANCE_INTERVAL
-    ///      after it, instead of the index's own interval (XS-3).
-    bool private _maskedFill;
 
     /// @inheritdoc IWeightedHub
     mapping(address account => mapping(address token => uint256 amount)) public claimOf;
@@ -150,15 +157,10 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
     /// @inheritdoc IWeightedHub
     uint256 public lastRebalance;
 
-    /// @inheritdoc IWeightedHub
-    uint256 public restartAllowedAt;
-
-    /// @dev The quote the owner or guardian posted with a start: one price per component, zero for a kept one, and
-    ///      its tolerance. It binds the fills of proposal `_quoteProposal` alone: a later proposal starts without
-    ///      it, so nothing has to clear it.
+    /// @dev The quote the owner or guardian posted with the last start: one price per component, zero for a kept
+    ///      one, and its tolerance. Every start writes it, so it binds the fills of the pending proposal alone.
     uint128[] private _quote;
     uint256 private _quoteTolerance;
-    uint256 private _quoteProposal;
 
     modifier onlyInitialized() {
         _checkInitialized();
@@ -177,8 +179,9 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         string calldata name_,
         string calldata symbol_,
         ComponentInit[] calldata components_,
-        Config calldata config_
-    ) external initializer {
+        Config calldata config_,
+        FirstIssue calldata first_
+    ) external nonReentrant initializer {
         if (msg.sender != FACTORY) revert NotFactory();
         uint256 n = components_.length;
         if (n < MIN_COMPONENTS || n > MAX_COMPONENTS) revert InvalidComponents();
@@ -203,7 +206,8 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
 
         uint256 total = 0;
         // The tokens seen so far, in memory: comparing the calldata structs again for each pair cost 2.8M gas at a
-        // hundred components.
+        // hundred components. The comparison is of every pair, so it is what grows fastest with the count, and with
+        // the factory's own it is what bounds MAX_COMPONENTS.
         address[] memory tokens = new address[](n);
         for (uint256 i = 0; i < n; ++i) {
             ComponentInit calldata c = components_[i];
@@ -224,6 +228,11 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         // Set once at creation, in the same transaction as the factory's IndexCreated event.
         // forge-lint: disable-next-line(missing-events-arithmetic)
         lastRebalance = block.timestamp;
+
+        // The creation's own first issue, if it has one: an issue as any other, under the guard, with the basket
+        // pulled from the creator the factory names. Every state above is written, so it sees a finished index, and
+        // a check it fails reverts the creation with it.
+        if (first_.shares != 0) _issue(first_.from, first_.shares, first_.to, address(0));
     }
 
     // ---------------------------------------------------------------------
@@ -232,16 +241,18 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
 
     /// @inheritdoc IIndexHub
     function issue(uint256 shares, address to) external nonReentrant onlyInitialized {
-        _issue(shares, to, address(0));
+        _issue(msg.sender, shares, to, address(0));
     }
 
     /// @inheritdoc IIndexHub
     function issue(uint256 shares, address to, address referrer) external nonReentrant onlyInitialized {
-        _issue(shares, to, referrer);
+        _issue(msg.sender, shares, to, referrer);
     }
 
-    /// @dev Mints `shares` to `to` and the fee's shares to the recipients, then pulls the basket that backs them all.
-    function _issue(uint256 shares, address to, address referrer) private {
+    /// @dev Mints `shares` to `to` and the fee's shares to the recipients, then pulls from `from` the basket that
+    ///      backs them all. `from` is the caller, except in the first issue of a creation, where the caller is the
+    ///      factory and `from` the creator it names ({initialize}).
+    function _issue(address from, uint256 shares, address to, address referrer) private {
         if (shares == 0) revert ZeroShares();
         _checkRecipient(to);
         (bool allowed, address creator, address platform) = _feeTerms(to);
@@ -258,7 +269,7 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         _mint(to, shares);
         // The factory call above is a view; nothing external can run in between.
         // forge-lint: disable-next-line(reentrancy-events)
-        emit Issued(msg.sender, to, shares, amounts);
+        emit Issued(from, to, shares, amounts);
         _mintFeeShares(
             gross - shares,
             _platformPart(gross - shares, cfg.platformFeeBps, cfg.creatorFeeBps),
@@ -267,7 +278,13 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
             creator,
             platform
         );
+        _pullBasket(from, amounts, supply, scale);
+    }
 
+    /// @dev Pulls `amounts`, the basket of an issue, from `from`, one component after the other, with the checks that
+    ///      revert the whole issue: every leg already backs `supply`, the supply before this issue, at `scale`, and
+    ///      every component arrives in full and can leave again. Apart from {_issue} only for the compiler's stack.
+    function _pullBasket(address from, uint256[] memory amounts, uint256 supply, uint256 scale) private {
         uint256 n = amounts.length;
         for (uint256 i = 0; i < n; ++i) {
             IERC20 token = IERC20(_components[i].token);
@@ -277,7 +294,10 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
             uint256 required =
                 _backing(supply, _components[i].units, scale, Math.Rounding.Floor) + totalClaims[address(token)];
             if (before < required) revert Underbacked(address(token), before, required);
-            token.safeTransferFrom(msg.sender, address(this), amounts[i]);
+            // `from` is the caller, or, in a creation's first issue, the creator the factory names: only the factory
+            // calls {initialize}, once per index, and it names its own caller.
+            // forge-lint: disable-next-line(arbitrary-send-erc20)
+            token.safeTransferFrom(from, address(this), amounts[i]);
             uint256 arrived = token.balanceOf(address(this));
             // Rejects fee-on-transfer tokens, even a listed token that starts charging a fee later.
             if (arrived - before < amounts[i]) revert TransferAmountMismatch(address(token));
@@ -300,11 +320,23 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
 
     /// @inheritdoc IWeightedHub
     function claim(address token, address to) external nonReentrant returns (uint256 amount) {
-        _checkRecipient(to);
         amount = claimOf[msg.sender][token];
+        _claim(token, to, amount);
+    }
+
+    /// @inheritdoc IWeightedHub
+    function claim(address token, address to, uint256 amount) external nonReentrant {
+        uint256 recorded = claimOf[msg.sender][token];
+        if (amount > recorded) revert ClaimTooLarge(token, amount, recorded);
+        _claim(token, to, amount);
+    }
+
+    /// @dev Pays `amount` of the caller's claim on `token` to `to`. The caller's claim covers `amount`.
+    function _claim(address token, address to, uint256 amount) private {
+        _checkRecipient(to);
         if (amount == 0) revert NothingToClaim(token);
 
-        delete claimOf[msg.sender][token];
+        claimOf[msg.sender][token] -= amount;
         totalClaims[token] -= amount;
         emit Claimed(msg.sender, to, token, amount);
 
@@ -502,11 +534,6 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
     // ---------------------------------------------------------------------
 
     /// @inheritdoc IWeightedHub
-    function startRebalance(uint256 keepMask) external nonReentrant onlyInitialized {
-        _start(keepMask);
-    }
-
-    /// @inheritdoc IWeightedHub
     function startRebalance(uint256 keepMask, uint256[] calldata prices, uint256 tolerance)
         external
         nonReentrant
@@ -538,13 +565,13 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
             else _quote[i] = entry;
         }
         _quoteTolerance = tolerance;
-        _quoteProposal = proposalId;
         // The factory call above is a view; nothing external can run in between.
         // forge-lint: disable-next-line(reentrancy-events)
         emit RebalanceQuoted(proposalId, posted, tolerance);
     }
 
-    /// @dev Starts a rebalance for `msg.sender` under the clock and the keep-mask rules. Its id is `proposalCount`.
+    /// @dev Starts a rebalance under the clock and the keep-mask rules, for the owner or guardian, whom
+    ///      {startRebalance} checked. Its id is `proposalCount`.
     function _start(uint256 keepMask) private {
         uint256 earliest = _earliestRebalance();
         if (block.timestamp < earliest) revert RebalanceTooSoon(earliest);
@@ -554,14 +581,6 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         }
         uint256 n = _components.length;
         if (keepMask >> n != 0 || n - _countBits(keepMask) < MIN_COMPONENTS) revert InvalidKeepMask(keepMask);
-        if (
-            // A view on the factory, by STATICCALL: nothing it reaches can change state, so nothing re-enters.
-            // aderyn-fp-next-line(reentrancy-state-change)
-            (keepMask != 0 || block.timestamp < _permissionlessAt(pendingEta))
-                && !IWeightedIndexFactory(FACTORY).isOwnerOrGuardian(msg.sender)
-        ) {
-            revert Unauthorized(msg.sender);
-        }
 
         uint256 eta = block.timestamp + REBALANCE_DELAY;
         _eta = eta;
@@ -572,13 +591,13 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         emit RebalanceStarted(proposalId, rebalanceNonce + 1, msg.sender, keepMask, eta);
     }
 
-    /// @dev The earliest time the next rebalance may start: the index's interval after the last settlement, or only
-    ///      MIN_REBALANCE_INTERVAL if that settlement had a keep mask, whatever mask the next start names (XS-3).
-    ///      So a sliver filled behind a mask holds the index off a week at most. And the guardian can renew a keep
-    ///      around a frozen component as soon as anyone could start without one. Any other fill, a sliver included,
-    ///      restarts the index's own interval, for the owner and guardian as for anyone.
+    /// @dev The earliest time the owner or guardian may start the next rebalance: the index's own interval after its
+    ///      creation, and MIN_REBALANCE_INTERVAL after each fill, whatever it traded and whatever its mask. A fill
+    ///      that traded next to nothing at an auction's last second so holds the index off its weights for a week at
+    ///      most, never its whole interval (RW-3), and a keep around a frozen component can be renewed a week on
+    ///      (XS-3).
     function _earliestRebalance() private view returns (uint256) {
-        return lastRebalance + (_maskedFill ? MIN_REBALANCE_INTERVAL : _config.rebalanceInterval);
+        return lastRebalance + (rebalanceNonce == 0 ? _config.rebalanceInterval : MIN_REBALANCE_INTERVAL);
     }
 
     /// @dev How many bits `mask` sets. A keep mask must leave two components moving: one alone has nothing to trade
@@ -591,31 +610,30 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         }
     }
 
-    /// @dev The earliest time anyone, not only the owner or guardian, may start a rebalance.
-    ///      A cancel holds strangers off for REBALANCE_DELAY. So does an auction that expired unfilled (`pendingEta` is
-    ///      then the expired proposal's). This gives the owner and guardian the first move. They are never held off.
-    function _permissionlessAt(uint256 pendingEta) private view returns (uint256) {
-        uint256 afterExpiry = pendingEta == 0 ? 0 : pendingEta + AUCTION_DURATION + REBALANCE_DELAY;
-        return Math.max(restartAllowedAt, afterExpiry);
+    /// @inheritdoc IWeightedHub
+    function cancelRebalance() external nonReentrant onlyInitialized {
+        _cancel();
     }
 
     /// @inheritdoc IWeightedHub
-    function cancelRebalance() external nonReentrant onlyInitialized {
-        uint256 eta = _eta;
-        if (eta == 0) revert NoPendingRebalance();
+    function cancelRebalance(uint256 proposalId) external nonReentrant onlyInitialized {
+        // A Safe signs a cancel for the proposal its signers read. By the time it lands, the other role may have
+        // cancelled that one and started another, which this cancel was never meant for (CA-S02).
+        uint256 latest = proposalCount;
+        if (proposalId != latest) revert StaleProposal(proposalId, latest);
+        _cancel();
+    }
+
+    /// @dev Cancels the pending rebalance, or clears one whose auction expired, for the owner or guardian.
+    function _cancel() private {
+        if (_eta == 0) revert NoPendingRebalance();
         // A view on the factory, by STATICCALL: nothing it reaches can change state, so nothing re-enters.
         // aderyn-fp-next-line(reentrancy-state-change)
         if (!IWeightedIndexFactory(FACTORY).isOwnerOrGuardian(msg.sender)) revert Unauthorized(msg.sender);
-        // Cancelling an auction that already expired only clears the stale proposal. Its expiry already holds
-        // strangers off until its deadline plus REBALANCE_DELAY. Restarting the delay from now would push that out
-        // for no reason (VR-04).
-        uint256 restartAt =
-            block.timestamp <= eta + AUCTION_DURATION ? block.timestamp + REBALANCE_DELAY : _permissionlessAt(eta);
         _clearPendingRebalance();
-        restartAllowedAt = restartAt;
         // The factory call above is a view; nothing external can run in between.
         // forge-lint: disable-next-line(reentrancy-events)
-        emit RebalanceCancelled(proposalCount, msg.sender, restartAt);
+        emit RebalanceCancelled(proposalCount, msg.sender);
     }
 
     /// @inheritdoc IWeightedHub
@@ -711,21 +729,24 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         }
     }
 
-    /// @dev Writes the settlement's new units (they carry the same scale as the old ones), records whether it had a
-    ///      keep mask, bumps the nonce and clears the pending rebalance.
+    /// @dev Writes the settlement's new units (they carry the same scale as the old ones), bumps the nonce and clears
+    ///      the pending rebalance.
     function _applyRebalance(uint256[] memory units) private returns (uint256 id) {
         uint256 n = units.length;
         for (uint256 i = 0; i < n; ++i) {
             _components[i].units = SafeCast.toUint96(units[i]);
         }
-        _maskedFill = _keepMask != 0;
         id = ++rebalanceNonce;
         lastRebalance = block.timestamp;
         _clearPendingRebalance();
     }
 
+    /// @dev Clears the pending proposal. Each caller emits the event that records it: RebalanceCancelled from a
+    ///      cancel, Rebalanced from a settlement. The lint does not follow the cancel's private caller to its event.
     function _clearPendingRebalance() private {
+        // forge-lint: disable-next-line(missing-events-access-control)
         delete _eta;
+        // forge-lint: disable-next-line(missing-events-access-control)
         delete _keepMask;
     }
 
@@ -784,10 +805,8 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         uint256[] memory units = _recordedUnits();
         (bar, gain, amountsOut, amountsIn) =
             IWeightedMath(MATH).settlement(elapsed, supply, scale, units, newUnits, weights, _keepMask);
-        // A quote posted with this proposal's start can only refuse what the settlement above accepted.
-        if (_quoteProposal == proposalCount) {
-            IWeightedMath(MATH).quoteCheck(units, newUnits, _quotePrices(n), _quoteTolerance);
-        }
+        // The quote this proposal's start posted, at its prices: it can only refuse what the settlement accepted.
+        IWeightedMath(MATH).quoteCheck(units, newUnits, _quotePrices(n), _quoteTolerance);
     }
 
     /// @dev The stored quote's prices, one per component.
@@ -865,6 +884,23 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
     }
 
     /// @inheritdoc IWeightedHub
+    function setWeights(uint256[] calldata weights) external nonReentrant onlyInitialized {
+        if (msg.sender != FACTORY) revert NotFactory();
+        uint256 pendingEta = _eta;
+        if (pendingEta != 0 && block.timestamp <= pendingEta + AUCTION_DURATION) {
+            revert RebalancePending(pendingEta + AUCTION_DURATION);
+        }
+        uint256 n = _weights.length;
+        if (weights.length != n) revert InvalidComponents();
+        // A false positive: nothing in this function calls out, and the factory's call to it is the last thing it does.
+        // forge-lint: disable-next-line(reentrancy-events)
+        emit WeightsChanged(weights);
+        for (uint256 i = 0; i < n; ++i) {
+            _weights[i] = SafeCast.toUint16(weights[i]);
+        }
+    }
+
+    /// @inheritdoc IWeightedHub
     function componentWeights() external view returns (uint256[] memory weights) {
         uint256 n = _weights.length;
         weights = new uint256[](n);
@@ -917,7 +953,7 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
 
     /// @inheritdoc IWeightedHub
     function rebalanceQuote() external view returns (uint256[] memory prices, uint256 tolerance) {
-        if (_eta == 0 || _quoteProposal != proposalCount) return (new uint256[](0), 0);
+        if (_eta == 0) return (new uint256[](0), 0);
         return (_quotePrices(_components.length), _quoteTolerance);
     }
 
@@ -935,8 +971,7 @@ contract WeightedHub is Initializable, ERC20Upgradeable, ERC20PermitUpgradeable,
         if (_getInitializedVersion() != 1) return false;
         if (block.timestamp < _earliestRebalance()) return false;
         uint256 pendingEta = _eta;
-        if (pendingEta != 0 && block.timestamp <= pendingEta + AUCTION_DURATION) return false;
-        return block.timestamp >= _permissionlessAt(pendingEta);
+        return pendingEta == 0 || block.timestamp > pendingEta + AUCTION_DURATION;
     }
 
     /// @inheritdoc IWeightedHub

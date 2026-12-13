@@ -9,7 +9,9 @@ import {IWeightedHub} from "./IWeightedHub.sol";
 /// @notice Creates indexes whose creators choose each component's weight. Only an account the owner approved creates
 ///         one ({setApprovedCreator}). Components come from a whitelist that the owner lists behind a timelock.
 /// @dev "Owner only" functions revert with OpenZeppelin's `OwnableUnauthorizedAccount` for any other caller.
-///      "Owner or guardian" functions revert with `Unauthorized`. Neither the factory nor any index reads a price.
+///      "Owner or guardian" functions revert with `Unauthorized`. No contract reads a feed, and no issue, redeem or claim
+///      reads a price. A rebalance fill is checked against the quote the owner or guardian posts with its start
+///      (`IWeightedHub.startRebalance`), which can only refuse a fill.
 interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     /// @notice One component of an index to create.
     /// @param token A whitelisted token.
@@ -58,9 +60,10 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
         IWeightedHub.Config config,
         bool listed
     );
-    /// @notice The owner set the fee policy that every index created from now on copies: the platform's fee, its
-    ///         yearly streaming fee, the referrer's share of the platform's fee, the recipient of the platform's shares
-    ///         and creation fees, and the creation fee in wei.
+    /// @notice The owner set the fee policy. Every index created from now on copies the platform's fee, its yearly
+    ///         streaming fee and the referrer's share of the platform's fee. The recipient of the platform's shares
+    ///         and of the creation fees is read by every index, old and new, at each call from now on; the creation
+    ///         fee, in wei, is what {createIndex} takes from now on.
     event FeePolicySet(
         uint16 platformFeeBps,
         uint16 platformStreamingBps,
@@ -78,13 +81,14 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     event MinterAllowed(address indexed index, address indexed account, bool allowed);
     /// @notice `index`'s creator opened it to every minter, for good.
     event MintingOpened(address indexed index);
-    /// @notice The owner proposed listing `token`, which reports `decimals`, executable from `eta`.
-    event ListingProposed(address indexed token, uint256 eta, uint8 decimals);
-    /// @notice A pending listing was cancelled.
-    event ListingCancelled(address indexed token);
+    /// @notice `by`, the owner or guardian, paused the issue of new shares of `index`, or of every index when `index`
+    ///         is zero.
+    event MintingPaused(address indexed index, address indexed by);
+    /// @notice The owner lifted the pause on `index`, or the pause on every index when `index` is zero.
+    event MintingResumed(address indexed index);
     /// @notice `token` was listed (`allowed`) or delisted.
     event TokenWhitelisted(address indexed token, bool allowed);
-    /// @notice `token`'s listing took effect with `decimals`, which bound the units an index may start it with.
+    /// @notice `token` was listed with `decimals`, which bound the units an index may start it with.
     event TokenDecimalsSet(address indexed token, uint8 decimals);
     /// @notice The owner proposed `newGuardian`, executable from `eta`.
     event GuardianProposed(address indexed newGuardian, uint256 eta);
@@ -92,6 +96,11 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     event GuardianChangeCancelled(address indexed newGuardian);
     /// @notice The guardian changed.
     event GuardianSet(address indexed previousGuardian, address indexed newGuardian);
+    /// @notice `index`'s creator proposed new `weights`, which apply from `eta`.
+    event WeightsProposed(address indexed index, uint256[] weights, uint256 eta);
+    /// @notice A pending change of `index`'s weights was cancelled: by its creator, the owner or the guardian, or by
+    ///         the creator role moving on.
+    event WeightsCancelled(address indexed index);
 
     /// @notice {createIndex} from `account`, which the owner has not approved to create indexes.
     error CreatorNotApproved(address account);
@@ -113,14 +122,6 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     error NotAContract(address token);
     /// @notice `token` reports more than 18 decimals.
     error InvalidDecimals(address token, uint8 decimals);
-    /// @notice `token` already has a listing that has not expired, executable from `eta`.
-    error ListingPending(address token, uint256 eta);
-    /// @notice `token` has no pending listing.
-    error NoPendingListing(address token);
-    /// @notice `token`'s listing is executable from `eta`.
-    error ListingNotReady(address token, uint256 eta);
-    /// @notice `token`'s listing expired at `deadline`; propose it again.
-    error ListingExpired(address token, uint256 deadline);
     /// @notice `token` is not whitelisted.
     error NotWhitelisted(address token);
     /// @notice `token` is already whitelisted.
@@ -153,6 +154,12 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     error InvalidFeePolicy();
     /// @notice {openMinting} on `index`, which is not gated.
     error NotGated(address index);
+    /// @notice `index` has no pending change of weights.
+    error NoPendingWeights(address index);
+    /// @notice `index`'s pending weights apply from `eta`.
+    error WeightsNotReady(address index, uint256 eta);
+    /// @notice `index`'s pending weights could apply until `deadline`, which has passed.
+    error WeightsExpired(address index, uint256 deadline);
 
     /// @notice Fewest components an index can hold: one alone is always on its weight.
     function MIN_COMPONENTS() external view returns (uint256);
@@ -193,20 +200,17 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     /// @notice Longest rebalance interval an index can be created with. Only the factory checks it.
     function MAX_REBALANCE_INTERVAL() external view returns (uint256);
 
-    /// @notice Delay before a listing can be executed.
-    function LISTING_DELAY() external view returns (uint256);
-
     /// @notice Delay before a guardian change can be executed.
     function GUARDIAN_DELAY() external view returns (uint256);
 
-    /// @notice How long a proposal stays executable after its delay.
+    /// @notice How long a guardian change or a change of weights stays executable after its delay.
     function PROPOSAL_WINDOW() external view returns (uint256);
 
     /// @notice The `WeightedHub` every index is a clone of.
     function IMPLEMENTATION() external view returns (address);
 
-    /// @notice The guardian: cancels listings, rebalances and its own removal, delists, and starts rebalances early or
-    ///         with a keep mask. Zero when there is none.
+    /// @notice The guardian: with the owner, starts every rebalance with a quote, with a keep mask if it chooses; cancels
+    ///         rebalances and its own removal; delists. Zero when there is none.
     function guardian() external view returns (address);
 
     /// @notice The proposed guardian; zero when no change was proposed. Stays set after the proposal expires: read
@@ -226,20 +230,13 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     /// @notice Every whitelisted token, in no particular order.
     function whitelistedTokens() external view returns (address[] memory);
 
-    /// @notice `token`'s decimals as read when its listing was proposed; zero for a token never listed. Delisting
+    /// @notice `token`'s decimals as read when it was listed; zero for a token never listed. Delisting
     ///         keeps them. They only bound the units an index may start with ({maxUnitsOf}).
     function decimalsOf(address token) external view returns (uint8);
 
     /// @notice Most raw units of `token` an index may start with: MAX_WHOLE_TOKENS whole tokens at its listed decimals,
     ///         capped at MAX_UNITS.
     function maxUnitsOf(address token) external view returns (uint256);
-
-    /// @notice When `token`'s pending listing becomes executable; zero when none was proposed. Stays set after it
-    ///         expires: read {listingPending}.
-    function listingEta(address token) external view returns (uint256);
-
-    /// @notice Whether `token` has a listing that can still be executed or is waiting out its delay.
-    function listingPending(address token) external view returns (bool);
 
     /// @notice Whether a guardian change can still be executed or is waiting out its delay.
     function guardianChangePending() external view returns (bool);
@@ -261,10 +258,29 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     /// @notice Whether `account` may be issued shares of `index` while it is gated. The creator needs no entry.
     function isAllowedMinter(address index, address account) external view returns (bool);
 
-    /// @notice What `index` reads at each issue and redeem: whether `to` may receive new shares (always true when the
-    ///         index is not gated or `to` is its creator, who could allow itself anyway), its creator, and the
-    ///         platform recipient.
+    /// @notice What `index` reads at each issue and redeem: whether `to` may receive new shares, its creator, and the
+    ///         platform recipient. `allowed` is false while minting is paused, on `index` or on every index
+    ///         ({mintingPaused}); otherwise it is true when the index is not gated or `to` is its creator, who could
+    ///         allow itself anyway, or an account its creator allowed. Only an issue reads `allowed`: a redeem, a
+    ///         claim, a fee accrual and a rebalance take the two recipients and nothing else.
     function feeTerms(address index, address to) external view returns (bool allowed, address creator, address platform);
+
+    /// @notice Whether the issue of new shares is paused: of `index`, or, asked of the zero address, of every index.
+    ///         An index issues only while neither is. Nothing else reads it: holders redeem, skip a frozen
+    ///         component, collect claims and transfer as before, and rebalances go on.
+    function mintingPaused(address index) external view returns (bool);
+
+    /// @notice Owner or guardian. Stops the issue of new shares of `index`, a factory index (NotIndex otherwise), or
+    ///         of every index of this factory when `index` is zero, at once: the brake for an index, or a build,
+    ///         found to have a fault, so that no new deposit enters it. It stops nothing else and moves nothing: no
+    ///         redeem, claim, transfer or rebalance reads it. While it holds, an issue reverts `NotAllowedMinter`,
+    ///         a creation with a first issue with it.
+    function pauseMinting(address index) external;
+
+    /// @notice Owner only. Lifts the pause on `index`, or the pause on every index when `index` is zero; each is
+    ///         lifted on its own. The guardian can pause and cannot resume, so a pause the owner set stays until the
+    ///         owner lifts it.
+    function resumeMinting(address index) external;
 
     /// @notice The platform's fee an index created now copies, in basis points of the shares on every issue and
     ///         redeem.
@@ -292,8 +308,9 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
 
     /// @notice The pending creator of `index` only (Unauthorized otherwise). Takes the creator role, so `creatorOf`
     ///         never names an account that did not agree to it (RX-22). The index's streaming fee is accrued first,
-    ///         so what was earned up to the handover goes to the outgoing creator. Reverts if called from inside one
-    ///         of the index's own calls, such as a rebalance callback.
+    ///         so what was earned up to the handover goes to the outgoing creator. A change of weights the outgoing
+    ///         creator proposed is cancelled with it (WeightsCancelled): the new creator proposes its own (HK-16).
+    ///         Reverts if called from inside one of the index's own calls, such as a rebalance callback.
     function acceptCreator(address index) external;
 
     /// @notice `index`'s creator only. Lets `account` be issued shares of `index` (`allowed`), or no longer. Only a
@@ -326,8 +343,8 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
     ///         - Only an approved creator (CreatorNotApproved otherwise).
     ///         - Takes the fee rates from `params` and the current policy.
     ///         - `msg.value` must equal the policy's creation fee; it is forwarded to the platform recipient.
-    ///         Reads no price. The app derives the units from the weights at current prices, and rebalances bring an
-    ///         index toward its weights.
+    ///         The index is created with no shares. An index narrow enough for one transaction is created with its
+    ///         first issue instead, by {createAndIssue}.
     /// @param components Between MIN_COMPONENTS and MAX_COMPONENTS distinct whitelisted tokens, with their weights and
     ///        units.
     /// @param params The creator's fee, the platform fee it accepts, the rebalance interval, and the gate and listing
@@ -337,6 +354,25 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
         string calldata symbol,
         ComponentSpec[] calldata components,
         IndexParams calldata params
+    ) external payable returns (address index);
+
+    /// @notice Creates an index as {createIndex} does and, in the same call, issues its first `shares` to `to`:
+    ///         creating the index is buying it. The basket is pulled from the caller by the new index itself, as
+    ///         `issue` pulls it, so the caller approves every component to the address {predictIndexAddress} gives
+    ///         before calling. It is an issue as any other: the index's fee is charged, a gated index issues only to
+    ///         its creator, and a component that arrives short or could not leave again reverts the whole creation,
+    ///         so no index is left behind that its own creator could not back.
+    ///         Creating and issuing together cost about what the two calls cost apart, so the widest indexes do not
+    ///         fit one transaction: those are created with {createIndex} and issued afterwards.
+    /// @param shares Shares `to` receives, non-zero (`ZeroShares` otherwise); 1e18 is one whole index token.
+    /// @param to Receives the shares.
+    function createAndIssue(
+        string calldata name,
+        string calldata symbol,
+        ComponentSpec[] calldata components,
+        IndexParams calldata params,
+        uint256 shares,
+        address to
     ) external payable returns (address index);
 
     /// @notice Owner only. Lets `account` create indexes (`approved`), or no longer. It takes effect at once and
@@ -362,18 +398,42 @@ interface IWeightedIndexFactory is IIndexFactory, IXindexErrors {
         uint256 creationFee_
     ) external;
 
-    /// @notice Owner only. Proposes listing `token`. Its decimals are read and recorded now. Anyone can execute it
-    ///         from LISTING_DELAY later, within PROPOSAL_WINDOW. A listing reaches only indexes created afterwards.
-    function proposeListing(address token) external;
-
-    /// @notice Owner or guardian. Cancels `token`'s pending listing.
-    function cancelListing(address token) external;
-
-    /// @notice Anyone. Executes `token`'s listing once its delay has passed and before it expires.
-    function executeListing(address token) external;
+    /// @notice Owner only. Lists `token` at once, reading and recording its decimals. A listing reaches only indexes
+    ///         created afterwards, and only wallets the owner approved create one; the owner or guardian delists.
+    function listToken(address token) external;
 
     /// @notice Owner or guardian. Removes `token` from the whitelist; existing indexes keep it.
     function delist(address token) external;
+
+    // ---------------------------------------------------------------------
+    // Changing an index's weights (`docs/design/changeable-weights.md`)
+    // ---------------------------------------------------------------------
+
+    /// @notice How long a proposed change of weights waits before anyone may apply it: 7 days, in which holders who
+    ///         disagree leave at full value.
+    function WEIGHTS_DELAY() external view returns (uint256);
+
+    /// @notice When `index`'s pending weights apply; zero when none is pending.
+    function weightsEta(address index) external view returns (uint256);
+
+    /// @notice `index`'s pending weights and when they apply; both empty when none is pending.
+    function pendingWeights(address index) external view returns (uint256[] memory weights, uint256 eta);
+
+    /// @notice `index`'s creator only. Proposes new `weights` for `index`'s components,
+    ///         in component order: each at least one basis point, all summing to TOTAL_WEIGHT, as at creation. Its
+    ///         coins never change. Replaces a pending proposal and restarts the delay. Applies from `block.timestamp`
+    ///         plus WEIGHTS_DELAY, by anyone, within PROPOSAL_WINDOW after that. Reverts NotIndex, Unauthorized or
+    ///         InvalidWeights. The index's next rebalance, under the roles' quote, moves its units to them.
+    function proposeWeights(address index, uint256[] calldata weights) external;
+
+    /// @notice `index`'s creator, the owner or the guardian. Cancels `index`'s pending weights. Reverts Unauthorized
+    ///         or NoPendingWeights.
+    function cancelWeights(address index) external;
+
+    /// @notice Anyone. Applies `index`'s pending weights once WEIGHTS_DELAY has passed and before PROPOSAL_WINDOW ends
+    ///         after it; the index's units follow at its next rebalance. Reverts NoPendingWeights, WeightsNotReady,
+    ///         WeightsExpired, or the hub's RebalancePending while a rebalance is live.
+    function executeWeights(address index) external;
 
     /// @notice Owner only. Proposes `newGuardian` (zero removes the role), executable after GUARDIAN_DELAY.
     function proposeGuardian(address newGuardian) external;

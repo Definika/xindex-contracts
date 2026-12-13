@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity ^0.8.24;
 
+import {WeightedMath} from "../src/WeightedMath.sol";
 import {Test} from "forge-std/Test.sol";
 import {VmSafe} from "forge-std/Vm.sol";
 import {DeployChecks} from "../script/DeployChecks.sol";
@@ -10,7 +11,9 @@ import {WeightedIndexFactory} from "../src/WeightedIndexFactory.sol";
 import {WeightedHub} from "../src/WeightedHub.sol";
 import {MainnetAddresses} from "../script/MainnetAddresses.sol";
 import {BnbChainAddresses} from "../script/BnbChainAddresses.sol";
+import {BaseAddresses} from "../script/BaseAddresses.sol";
 import {ConfigureWeighted} from "../script/ConfigureWeighted.s.sol";
+import {ScriptUtils} from "../script/ScriptUtils.sol";
 import {IWeightedIndexFactory} from "../src/interfaces/IWeightedIndexFactory.sol";
 import {IndexZap} from "../src/IndexZap.sol";
 import {BasketBuilder} from "../src/BasketBuilder.sol";
@@ -26,6 +29,9 @@ import {MockUniversalRouter} from "./mocks/MockUniversalRouter.sol";
 import {MockUniswapV3Factory, MockUniswapV3Pool} from "./mocks/MockUniswapV3.sol";
 import {MockWETH} from "./mocks/MockWETH.sol";
 import {MockUSDT} from "./mocks/MockUSDT.sol";
+import {LocalVenues} from "./LocalVenues.sol";
+import {IUniversalRouter} from "../src/interfaces/IUniversalRouter.sol";
+import {IUniversalRouterSwaps} from "../src/interfaces/IUniversalRouterSwaps.sol";
 
 contract MockSafe {
     /// @dev Safe's sentinel, which both starts and ends its module list.
@@ -175,15 +181,16 @@ contract FakeWeightedFactory {
 /// @notice DeployWeighted recording this very build, whatever it is, so a test can deploy on chain 1 from any build,
 ///         `forge coverage`'s unoptimized one included.
 contract DeployWeightedThisBuild is DeployWeighted {
-    function releaseInitCodeHashes() public pure override returns (bytes32[4] memory) {
+    function releaseInitCodeHashes() public pure override returns (bytes32[5] memory) {
         return buildInitCodeHashes();
     }
 }
 
 /// @notice DeployWeighted recording a build no compiler produces.
 contract DeployWeightedOtherBuild is DeployWeighted {
-    function releaseInitCodeHashes() public pure override returns (bytes32[4] memory released) {
-        released = [bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4))];
+    function releaseInitCodeHashes() public pure override returns (bytes32[5] memory released) {
+        released =
+            [bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), bytes32(uint256(4)), bytes32(uint256(5))];
     }
 }
 
@@ -199,9 +206,11 @@ contract ScriptsTest is Test {
     address usdc;
     address usdt;
     address owner = makeAddr("owner");
-    address guardian = makeAddr("guardian");
+    /// @dev The guardian's Safe, of two signatures: on a mainnet the scripts take no single key for it (CA-M4).
+    address guardian;
 
     function setUp() public {
+        guardian = address(new MockSafe(2));
         deployer = new DeployWeighted();
         testMarket = new SetupTestMarket();
         router = new MockUniversalRouter(makeAddr("poolManager"));
@@ -243,7 +252,7 @@ contract ScriptsTest is Test {
 
         MockSafe twoOfN = new MockSafe(2);
         vm.expectRevert(abi.encodeWithSelector(DeployChecks.OwnerThresholdTooLow.selector, address(twoOfN), 2));
-        deployer.checkOwner(address(twoOfN)); // two signatures no longer suffice (the owner's call on 2026-09-30)
+        deployer.checkOwner(address(twoOfN)); // two signatures no longer suffice
         assertEq(deployer.MIN_OWNER_THRESHOLD(), 3);
         deployer.checkOwner(address(new MockSafe(3))); // a real multisig, as the design's 3-of-5
     }
@@ -302,6 +311,39 @@ contract ScriptsTest is Test {
         vm.expectRevert(DeployChecks.GuardianRequired.selector);
         deployer.checkGuardian(owner, owner);
         deployer.checkGuardian(owner, guardian);
+        deployer.checkGuardian(owner, makeAddr("a key")); // any account is accepted off mainnet
+    }
+
+    /// @dev CA-M4: the deployment is documented with the guardian's Safe, and the script took any address for it. A
+    ///      single key passed every check, since a key has no signers to compare with the owner's, and so held the
+    ///      cancel of every rebalance and listing, the keep mask and the quote alone. On a mainnet the guardian is
+    ///      now a Safe of at least two signatures: a key, a delegated account, a contract that answers no Safe
+    ///      threshold and a Safe of one signature are each refused, before anything is deployed.
+    function test_CAM4_onAMainnetTheGuardianIsASafeOfMoreThanOneKey() public {
+        address key = makeAddr("a key");
+        address delegated = makeAddr("delegated");
+        vm.etch(delegated, abi.encodePacked(hex"ef0100", address(router)));
+        address silent = address(new SilentFallback());
+        address reverting = address(new RevertingThreshold());
+        MockSafe oneOfN = new MockSafe(1);
+        address safe = address(new MockSafe(3));
+
+        for (uint256 chain = 1; chain <= 56; chain += 55) {
+            vm.chainId(chain);
+            address[4] memory notSafes = [key, delegated, silent, reverting];
+            for (uint256 i = 0; i < notSafes.length; ++i) {
+                vm.expectRevert(abi.encodeWithSelector(DeployChecks.GuardianMustBeASafe.selector, notSafes[i]));
+                deployer.checkGuardian(safe, notSafes[i]);
+            }
+            vm.expectRevert(abi.encodeWithSelector(DeployChecks.GuardianThresholdTooLow.selector, address(oneOfN), 1));
+            deployer.checkGuardian(safe, address(oneOfN));
+            deployer.checkGuardian(safe, address(new MockSafe(2)));
+            assertEq(deployer.MIN_GUARDIAN_THRESHOLD(), 2);
+        }
+
+        vm.chainId(1);
+        vm.expectRevert(abi.encodeWithSelector(DeployChecks.GuardianMustBeASafe.selector, key));
+        deployer.deploy(safe, key, address(0), address(0), address(0), address(0));
     }
 
     function test_resolveRouter() public {
@@ -499,12 +541,13 @@ contract ScriptsTest is Test {
         assertEq(builder.USDC(), usdc, "and so does the builder");
         assertEq(builder.USDT(), usdt);
 
-        bytes32[5] memory codehashes = deployer.checkDeployment(factory, zap, builder, requests);
+        bytes32[6] memory codehashes = deployer.checkDeployment(factory, zap, builder, requests);
         assertEq(codehashes[0], keccak256(address(factory).code));
         assertEq(codehashes[1], keccak256(address(implementation).code));
         assertEq(codehashes[2], keccak256(address(zap).code));
         assertEq(codehashes[3], keccak256(address(builder).code));
         assertEq(codehashes[4], keccak256(address(requests).code));
+        assertEq(codehashes[5], keccak256(implementation.MATH().code));
     }
 
     /// @dev The owner and guardian pass every role gate.
@@ -536,8 +579,9 @@ contract ScriptsTest is Test {
         );
         deployer.checkDeployment(factory, zap, otherBuilder, requests);
         // A builder on this factory but another router.
-        BasketBuilder otherRouter =
-            new BasketBuilder(factory, new MockUniversalRouter(makeAddr("poolManager")), usdc, usdt);
+        BasketBuilder otherRouter = new BasketBuilder(
+            factory, new MockUniversalRouter(makeAddr("poolManager")), LocalVenues.none(), usdc, usdt
+        );
         vm.expectRevert(
             abi.encodeWithSelector(
                 DeployChecks.WrongWiring.selector,
@@ -564,22 +608,34 @@ contract ScriptsTest is Test {
         deployer.checkDeployment(WeightedIndexFactory(address(fake)), zap, builder, requests);
     }
 
+    /// @dev The zap and the builder of one deployment name the same DEX beside Uniswap: a builder naming another is
+    ///      refused, address by address.
+    function test_deployWeighted_checkDeploymentRefusesAnotherDex() public {
+        (WeightedIndexFactory factory, IndexZap zap,, MintRequests requests) = _deploy(owner, guardian);
+        address other = address(new MockUniversalRouter(makeAddr("otherPoolManager")));
+        BasketBuilder pancakeBuilder = new BasketBuilder(factory, router, LocalVenues.pancake(other), usdc, usdt);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployChecks.WrongWiring.selector, "BasketBuilder.LOCAL_ROUTER", address(0), other)
+        );
+        deployer.checkDeployment(factory, zap, pancakeBuilder, requests);
+    }
+
     /// @dev The zap, the builder and MintRequests of one deployment take the same two stablecoins: a zap or a builder
     ///      naming another USDC or USDT is refused.
     function test_deployWeighted_checkDeploymentRefusesOtherStables() public {
         (WeightedIndexFactory factory, IndexZap zap, BasketBuilder builder, MintRequests requests) =
             _deploy(owner, guardian);
         address otherUsd = address(new MockERC20("Other USD", "OUSD", 6));
-        IndexZap zapUsdc = new IndexZap(factory, router, otherUsd, usdt);
+        IndexZap zapUsdc = new IndexZap(factory, router, LocalVenues.none(), otherUsd, usdt);
         vm.expectRevert(abi.encodeWithSelector(DeployChecks.WrongWiring.selector, "IndexZap.USDC", usdc, otherUsd));
         deployer.checkDeployment(factory, zapUsdc, builder, requests);
-        IndexZap zapUsdt = new IndexZap(factory, router, usdc, otherUsd);
+        IndexZap zapUsdt = new IndexZap(factory, router, LocalVenues.none(), usdc, otherUsd);
         vm.expectRevert(abi.encodeWithSelector(DeployChecks.WrongWiring.selector, "IndexZap.USDT", usdt, otherUsd));
         deployer.checkDeployment(factory, zapUsdt, builder, requests);
-        BasketBuilder builderUsdc = new BasketBuilder(factory, router, otherUsd, usdt);
+        BasketBuilder builderUsdc = new BasketBuilder(factory, router, LocalVenues.none(), otherUsd, usdt);
         vm.expectRevert(abi.encodeWithSelector(DeployChecks.WrongWiring.selector, "BasketBuilder.USDC", usdc, otherUsd));
         deployer.checkDeployment(factory, zap, builderUsdc, requests);
-        BasketBuilder builderUsdt = new BasketBuilder(factory, router, usdc, otherUsd);
+        BasketBuilder builderUsdt = new BasketBuilder(factory, router, LocalVenues.none(), usdc, otherUsd);
         vm.expectRevert(abi.encodeWithSelector(DeployChecks.WrongWiring.selector, "BasketBuilder.USDT", usdt, otherUsd));
         deployer.checkDeployment(factory, zap, builderUsdt, requests);
     }
@@ -644,6 +700,7 @@ contract ScriptsTest is Test {
         vm.etch(MAINNET_UNIVERSAL_ROUTER, hex"00");
         vm.etch(BnbChainAddresses.USDC, hex"00");
         vm.etch(BnbChainAddresses.USDT, hex"00");
+        vm.etch(BnbChainAddresses.PANCAKE_UNIVERSAL_ROUTER, hex"00");
         DeployWeighted bnb = new DeployWeightedThisBuild();
         assertTrue(bnb.isPinnedChain());
         assertTrue(bnb.onBnbChain());
@@ -664,13 +721,24 @@ contract ScriptsTest is Test {
         bnb.resolveStable("USDC", MainnetAddresses.USDC, bnbUsdc);
 
         address[] memory market = bnb.marketContracts(bnbRouter);
-        assertEq(market.length, 2 + BnbChainAddresses.COUNT + 2, "the router, its PoolManager, 12 tokens, 2 stables");
+        assertEq(
+            market.length,
+            3 + BnbChainAddresses.COUNT + 2,
+            "the router, its PoolManager, PancakeSwap's router, the tokens, 2 stables"
+        );
         assertEq(market[0], bnbRouter);
         assertEq(market[1], BnbChainAddresses.POOL_MANAGER);
-        assertEq(market[2], BnbChainAddresses.WBNB);
-        assertEq(market[13], BnbChainAddresses.STABLE);
-        assertEq(market[14], BnbChainAddresses.USDC);
-        assertEq(market[15], BnbChainAddresses.USDT);
+        assertEq(market[2], BnbChainAddresses.PANCAKE_UNIVERSAL_ROUTER);
+        assertEq(market[3], BnbChainAddresses.WBNB);
+        assertEq(market[14], BnbChainAddresses.STABLE);
+        assertEq(market[3 + BnbChainAddresses.COUNT], BnbChainAddresses.USDC);
+        assertEq(market[4 + BnbChainAddresses.COUNT], BnbChainAddresses.USDT);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployChecks.RoleIsMarketContract.selector, BnbChainAddresses.PANCAKE_UNIVERSAL_ROUTER
+            )
+        );
+        bnb.checkRolesAreNotMarket(owner, BnbChainAddresses.PANCAKE_UNIVERSAL_ROUTER, bnbRouter);
         vm.expectRevert(abi.encodeWithSelector(DeployChecks.RoleIsMarketContract.selector, BnbChainAddresses.BTCB));
         bnb.checkRolesAreNotMarket(BnbChainAddresses.BTCB, guardian, bnbRouter);
         vm.expectRevert(abi.encodeWithSelector(DeployChecks.RoleIsMarketContract.selector, BnbChainAddresses.USDT));
@@ -700,6 +768,113 @@ contract ScriptsTest is Test {
         assertEq(builder.USDT(), BnbChainAddresses.USDT);
         assertEq(requests.USDC(), BnbChainAddresses.USDC);
         assertEq(requests.USDT(), BnbChainAddresses.USDT);
+        // BNB Chain's own DEX, PancakeSwap, from the book: its router and no factory, in the zap and the builder alike.
+        assertEq(uint8(zap.LOCAL_DEX()), uint8(IUniversalRouterSwaps.LocalDex.PancakeSwap));
+        assertEq(zap.LOCAL_ROUTER(), BnbChainAddresses.PANCAKE_UNIVERSAL_ROUTER);
+        assertEq(zap.AERO_CL_FACTORY(), address(0));
+        assertEq(builder.LOCAL_ROUTER(), BnbChainAddresses.PANCAKE_UNIVERSAL_ROUTER);
+        bnb.checkDeployment(factory, zap, builder, requests);
+        // A zap and a builder that left PancakeSwap out are not this chain's deployment.
+        IndexZap plainZap =
+            new IndexZap(factory, IUniversalRouter(bnbRouter), LocalVenues.none(), zap.USDC(), zap.USDT());
+        BasketBuilder plainBuilder =
+            new BasketBuilder(factory, IUniversalRouter(bnbRouter), LocalVenues.none(), zap.USDC(), zap.USDT());
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployChecks.WrongWiring.selector,
+                "IndexZap.LOCAL_ROUTER",
+                BnbChainAddresses.PANCAKE_UNIVERSAL_ROUTER,
+                address(0)
+            )
+        );
+        bnb.checkDeployment(factory, plainZap, plainBuilder, requests);
+    }
+
+    /// @dev On Base the market addresses are pinned to `BaseAddresses` as the other two chains' are to theirs: zero
+    ///      takes the book's, any other address is refused, every token of the book is a market contract no role may
+    ///      hold, a key is refused as owner, only the recorded build is broadcast (CF-5), and a Safe deploys from the
+    ///      book alone. BNB Chain's router address and Ethereum's both have code there, as on the real chain, and
+    ///      name nothing: before Base had a book, the first of them handed a deployment there BNB Chain's.
+    function test_deployWeighted_resolvesBasesAddressBook() public {
+        vm.chainId(BaseAddresses.CHAIN_ID);
+        address baseRouter = BaseAddresses.UNIVERSAL_ROUTER;
+        vm.etch(baseRouter, address(new MockUniversalRouter(BaseAddresses.POOL_MANAGER)).code);
+        vm.etch(MAINNET_UNIVERSAL_ROUTER, hex"00");
+        vm.etch(BnbChainAddresses.UNIVERSAL_ROUTER, hex"00");
+        vm.etch(BaseAddresses.USDC, hex"00");
+        vm.etch(BaseAddresses.USDT, hex"00");
+        vm.etch(BaseAddresses.AERO_METAROUTER, hex"00");
+        vm.etch(BaseAddresses.AERO_CL_FACTORY, hex"00");
+        vm.etch(BaseAddresses.AERO_VOLATILE_FACTORY, hex"00");
+        vm.etch(BaseAddresses.AERO_STABLE_FACTORY, hex"00");
+        DeployWeighted base = new DeployWeightedThisBuild();
+        assertTrue(base.isPinnedChain());
+        assertTrue(base.onBase());
+        assertFalse(base.onBnbChain());
+        assertEq(base.resolveRouter(address(0)), baseRouter);
+        assertEq(base.resolveStable("USDC", address(0), base.pinnedUsdc()), BaseAddresses.USDC);
+        assertEq(base.resolveStable("USDT", address(0), base.pinnedUsdt()), BaseAddresses.USDT);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployChecks.MainnetOverride.selector, "UNIVERSAL_ROUTER", BnbChainAddresses.UNIVERSAL_ROUTER
+            )
+        );
+        base.resolveRouter(BnbChainAddresses.UNIVERSAL_ROUTER); // BNB Chain's router is not Base's, code there or none
+        address baseUsdc = base.pinnedUsdc();
+        vm.expectRevert(abi.encodeWithSelector(DeployChecks.MainnetOverride.selector, "USDC", MainnetAddresses.USDC));
+        base.resolveStable("USDC", MainnetAddresses.USDC, baseUsdc);
+
+        address[] memory market = base.marketContracts(baseRouter);
+        assertEq(
+            market.length,
+            6 + BaseAddresses.COUNT + 2,
+            "the router, its PoolManager, Aero's router and factories, the tokens, 2 stables"
+        );
+        assertEq(market[1], BaseAddresses.POOL_MANAGER);
+        assertEq(market[2], BaseAddresses.AERO_METAROUTER);
+        assertEq(market[3], BaseAddresses.AERO_CL_FACTORY);
+        assertEq(market[4], BaseAddresses.AERO_VOLATILE_FACTORY);
+        assertEq(market[5], BaseAddresses.AERO_STABLE_FACTORY);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployChecks.RoleIsMarketContract.selector, BaseAddresses.AERO_METAROUTER)
+        );
+        base.checkRolesAreNotMarket(BaseAddresses.AERO_METAROUTER, guardian, baseRouter);
+        vm.expectRevert(abi.encodeWithSelector(DeployChecks.RoleIsMarketContract.selector, BaseAddresses.AERO));
+        base.checkRolesAreNotMarket(BaseAddresses.AERO, guardian, baseRouter);
+        vm.expectRevert(abi.encodeWithSelector(DeployChecks.RoleIsMarketContract.selector, BaseAddresses.USDT));
+        base.checkRolesAreNotMarket(owner, BaseAddresses.USDT, baseRouter);
+
+        // A mainnet: a key may not own the factory, another build is not broadcast, a Safe deploys from the book alone.
+        vm.expectRevert(abi.encodeWithSelector(DeployChecks.OwnerMustBeContract.selector, owner));
+        base.deploy(owner, guardian, address(0), address(0), address(0), address(0));
+        address safeOwner = address(new MockSafe(3));
+        DeployWeighted other = new DeployWeightedOtherBuild();
+        bytes32 built = other.buildInitCodeHashes()[0];
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployWeighted.BuildNotReleased.selector, "WeightedIndexFactory", bytes32(uint256(1)), built
+            )
+        );
+        other.deploy(safeOwner, guardian, address(0), address(0), address(0), address(0));
+        (WeightedIndexFactory factory, IndexZap zap, BasketBuilder builder, MintRequests requests) =
+            base.deploy(safeOwner, guardian, address(0), address(0), address(0), address(0));
+        assertEq(factory.owner(), safeOwner);
+        assertEq(address(zap.ROUTER()), baseRouter);
+        assertEq(zap.POOL_MANAGER(), BaseAddresses.POOL_MANAGER);
+        assertEq(zap.USDC(), BaseAddresses.USDC);
+        assertEq(zap.USDT(), BaseAddresses.USDT);
+        assertEq(address(builder.ROUTER()), baseRouter);
+        assertEq(builder.USDC(), BaseAddresses.USDC);
+        assertEq(requests.USDT(), BaseAddresses.USDT);
+        // Base's own DEX, Aero, from the book, in the zap and the builder alike.
+        assertEq(uint8(zap.LOCAL_DEX()), uint8(IUniversalRouterSwaps.LocalDex.Aero));
+        assertEq(zap.LOCAL_ROUTER(), BaseAddresses.AERO_METAROUTER);
+        assertEq(zap.AERO_CL_FACTORY(), BaseAddresses.AERO_CL_FACTORY);
+        assertEq(zap.AERO_VOLATILE_FACTORY(), BaseAddresses.AERO_VOLATILE_FACTORY);
+        assertEq(zap.AERO_STABLE_FACTORY(), BaseAddresses.AERO_STABLE_FACTORY);
+        assertEq(builder.LOCAL_ROUTER(), BaseAddresses.AERO_METAROUTER);
+        assertEq(builder.AERO_STABLE_FACTORY(), BaseAddresses.AERO_STABLE_FACTORY);
+        base.checkDeployment(factory, zap, builder, requests);
     }
 
     /// @dev The stablecoins the zap, the builder and MintRequests take resolve like the router: required off
@@ -724,12 +899,13 @@ contract ScriptsTest is Test {
         (WeightedIndexFactory factory, IndexZap zap, BasketBuilder builder, MintRequests requests) =
             _deploy(safeOwner, guardian);
 
-        bytes32[5] memory codehashes = deployer.checkDeployment(factory, zap, builder, requests);
+        bytes32[6] memory codehashes = deployer.checkDeployment(factory, zap, builder, requests);
         assertEq(codehashes[0], keccak256(address(factory).code));
         assertEq(codehashes[1], keccak256(factory.IMPLEMENTATION().code));
         assertEq(codehashes[2], keccak256(address(zap).code));
         assertEq(codehashes[3], keccak256(address(builder).code));
         assertEq(codehashes[4], keccak256(address(requests).code));
+        assertEq(codehashes[5], keccak256(WeightedHub(factory.IMPLEMENTATION()).MATH().code));
 
         (WeightedIndexFactory other, IndexZap otherZap, BasketBuilder otherBuilder,) = _deploy(safeOwner, guardian);
         vm.expectRevert(
@@ -786,13 +962,14 @@ contract ScriptsTest is Test {
     ///      dependency or to the compiler settings fails here until they are updated in the same reviewed commit, and
     ///      the failure prints the new values. `forge coverage` compiles without the optimizer, so it skips the pin.
     function test_CF5_theReleaseHashesAreThisBuilds() public view {
-        bytes32[4] memory pinned = deployer.releaseInitCodeHashes();
+        bytes32[5] memory pinned = deployer.releaseInitCodeHashes();
         if (vm.isContext(VmSafe.ForgeContext.Coverage)) return;
-        bytes32[4] memory built = deployer.buildInitCodeHashes();
+        bytes32[5] memory built = deployer.buildInitCodeHashes();
         assertEq(pinned[0], built[0], "FACTORY_INITCODE_HASH: set it to this build's WeightedIndexFactory hash");
         assertEq(pinned[1], built[1], "ZAP_INITCODE_HASH: set it to this build's IndexZap hash");
         assertEq(pinned[2], built[2], "BUILDER_INITCODE_HASH: set it to this build's BasketBuilder hash");
         assertEq(pinned[3], built[3], "REQUESTS_INITCODE_HASH: set it to this build's MintRequests hash");
+        assertEq(pinned[4], built[4], "MATH_INITCODE_HASH: set it to this build's WeightedMath hash");
         deployer.checkBuild(pinned);
     }
 
@@ -805,7 +982,7 @@ contract ScriptsTest is Test {
         address safe = address(new MockSafe(3));
 
         DeployWeighted other = new DeployWeightedOtherBuild();
-        bytes32[4] memory built = other.buildInitCodeHashes();
+        bytes32[5] memory built = other.buildInitCodeHashes();
         assertEq(other.releaseInitCodeHashes()[0], bytes32(uint256(1)), "a record no build matches");
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -814,21 +991,26 @@ contract ScriptsTest is Test {
         );
         other.deploy(safe, guardian, address(0), address(0), address(0), address(0));
 
-        bytes32[4] memory wrongZap = [built[0], bytes32(0), built[2], built[3]];
+        bytes32[5] memory wrongZap = [built[0], bytes32(0), built[2], built[3], built[4]];
         vm.expectRevert(
             abi.encodeWithSelector(DeployWeighted.BuildNotReleased.selector, "IndexZap", bytes32(0), built[1])
         );
         other.checkBuild(wrongZap);
-        bytes32[4] memory wrongBuilder = [built[0], built[1], bytes32(0), built[3]];
+        bytes32[5] memory wrongBuilder = [built[0], built[1], bytes32(0), built[3], built[4]];
         vm.expectRevert(
             abi.encodeWithSelector(DeployWeighted.BuildNotReleased.selector, "BasketBuilder", bytes32(0), built[2])
         );
         other.checkBuild(wrongBuilder);
-        bytes32[4] memory wrongRequests = [built[0], built[1], built[2], bytes32(0)];
+        bytes32[5] memory wrongRequests = [built[0], built[1], built[2], bytes32(0), built[4]];
         vm.expectRevert(
             abi.encodeWithSelector(DeployWeighted.BuildNotReleased.selector, "MintRequests", bytes32(0), built[3])
         );
         other.checkBuild(wrongRequests);
+        bytes32[5] memory wrongMath = [built[0], built[1], built[2], built[3], bytes32(0)];
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployWeighted.BuildNotReleased.selector, "WeightedMath", bytes32(0), built[4])
+        );
+        other.checkBuild(wrongMath);
 
         DeployWeighted same = new DeployWeightedThisBuild();
         assertEq(same.releaseInitCodeHashes()[1], built[1], "a record of this build");
@@ -927,7 +1109,7 @@ contract ScriptsTest is Test {
     ///      proposal with `ScriptUtils.symbolOf`, which reads the answer's offset and length before trusting them.
     function test_RT25_aSymbolInAnotherShapeIsAQuestionMarkNotARevert() public {
         ConfigureWeighted configure = new ConfigureWeighted();
-        WeightedIndexFactory factory = new WeightedIndexFactory(owner, guardian);
+        WeightedIndexFactory factory = new WeightedIndexFactory(owner, guardian, address(new WeightedMath()));
         bytes memory eighteen = abi.encode(uint256(18));
         bytes[7] memory answers = [
             abi.encode(bytes32("MKR")), // a bytes32 symbol, as MKR's
@@ -942,12 +1124,44 @@ contract ScriptsTest is Test {
         for (uint256 i = 0; i < answers.length; ++i) {
             address token = address(new RawAnswersToken(answers[i], eighteen));
             assertEq(
-                _labelOf(configure, factory, token),
-                string.concat("proposeListing ", symbols[i], " ", vm.toString(token))
+                _labelOf(configure, factory, token), string.concat("listToken ", symbols[i], " ", vm.toString(token))
             );
         }
         address genuine = address(new RawAnswersToken(abi.encode("RAW"), eighteen));
-        assertEq(_labelOf(configure, factory, genuine), string.concat("proposeListing RAW ", vm.toString(genuine)));
+        assertEq(_labelOf(configure, factory, genuine), string.concat("listToken RAW ", vm.toString(genuine)));
+    }
+
+    /// @dev A read of a token's symbol or decimals is bounded twice over. It keeps the answer's first 256 bytes, so an
+    ///      answer longer than any symbol reads as none instead of being copied whole. And it carries 300,000 gas, so a
+    ///      token that burns all it is given, as a precompile this EVM cannot execute does, takes that and no more: a
+    ///      run reads many such tokens and still ends.
+    function test_aTokensAnswerIsBoundedInSizeAndInGas() public {
+        ConfigureWeighted configure = new ConfigureWeighted();
+        WeightedIndexFactory factory = new WeightedIndexFactory(owner, guardian, address(new WeightedMath()));
+        bytes memory long = new bytes(300);
+        for (uint256 i = 0; i < long.length; ++i) {
+            long[i] = "A";
+        }
+        address verbose = address(new RawAnswersToken(abi.encode(string(long)), abi.encode(uint256(18))));
+        assertEq(_labelOf(configure, factory, verbose), string.concat("listToken ? ", vm.toString(verbose)));
+        bytes memory fits = new bytes(192);
+        for (uint256 i = 0; i < fits.length; ++i) {
+            fits[i] = "B";
+        }
+        address wordy = address(new RawAnswersToken(abi.encode(string(fits)), abi.encode(uint256(18))));
+        assertEq(
+            _labelOf(configure, factory, wordy), string.concat("listToken ", string(fits), " ", vm.toString(wordy))
+        );
+
+        uint256 before = gasleft();
+        for (uint256 i = 0; i < 20; ++i) {
+            address burner = address(uint160(uint256(keccak256(abi.encode("burns all its gas", i)))));
+            vm.etch(burner, hex"ef");
+            assertEq(ScriptUtils.symbolOf(burner), "?");
+            (bool answered,) = ScriptUtils.decimalsOf(burner);
+            assertFalse(answered);
+        }
+        assertLt(before - gasleft(), 20 * 2 * 400_000, "each read cost its bound, not the gas that was left");
     }
 
     /// @dev Safe mode's one label for a first listing of `token`.
@@ -980,11 +1194,20 @@ contract ScriptsTest is Test {
         view
         returns (MockUniswapV3Pool)
     {
-        return MockUniswapV3Pool(MockUniswapV3Factory(uniswap.factory).getPool(token, uniswap.weth, fee));
+        return _pool(uniswap, token, uniswap.weth, fee);
+    }
+
+    function _pool(SetupTestMarket.Uniswap memory uniswap, address token, address pair, uint24 fee)
+        internal
+        view
+        returns (MockUniswapV3Pool)
+    {
+        return MockUniswapV3Pool(MockUniswapV3Factory(uniswap.factory).getPool(token, pair, fee));
     }
 
     function test_testMarketSpecs() public view {
-        SetupTestMarket.Spec[] memory list = testMarket.specs();
+        SetupTestMarket.Spec[] memory list = testMarket.sepoliaSpecs();
+        assertEq(abi.encode(list), abi.encode(testMarket.specs()), "Sepolia's market off Base Sepolia");
         assertEq(list.length, 4);
         assertEq(list[0].symbol, "tUSDC");
         assertEq(list[0].decimals, 6);
@@ -994,6 +1217,88 @@ contract ScriptsTest is Test {
         assertEq(list[3].symbol, "tUNI");
         for (uint256 i = 1; i < list.length; ++i) {
             assertGt(list[i].supply, list[i].dripAmount);
+        }
+    }
+
+    function test_baseSepoliaMarketSpecs() public {
+        SetupTestMarket.Spec[] memory list = testMarket.baseSepoliaSpecs();
+        string[7] memory symbols = ["tUSDC", "tUSDT", "tWBTC", "tNVDA", "tAAPL", "tTSLA", "tCOIN"];
+        assertEq(list.length, symbols.length);
+        for (uint256 i = 0; i < list.length; ++i) {
+            assertEq(list[i].symbol, symbols[i]);
+            assertEq(list[i].currency, i < 2, "tUSDC and tUSDT are the currencies");
+            assertEq(list[i].pairsWithUsd, i > 0, "tUSDC pairs with WETH, every other token with tUSDC");
+            assertGt(list[i].supply, list[i].dripAmount);
+            assertGt(list[i].supply, 2 * testMarket.USD_PAIR_AMOUNT() * 10 ** list[i].decimals / list[i].pairPerToken);
+        }
+        assertEq(list[0].decimals, 6);
+        assertEq(list[1].decimals, 6);
+        assertEq(list[1].pairPerToken, 1e6, "tUSDT starts at one tUSDC");
+        assertGt(list[0].supply, (list.length - 1) * testMarket.USD_PAIR_AMOUNT(), "tUSDC seeds every tUSDC pool");
+
+        assertEq(testMarket.specs().length, 4, "Sepolia's market off Base Sepolia");
+        vm.chainId(testMarket.BASE_SEPOLIA_CHAIN_ID());
+        assertEq(testMarket.specs().length, 7, "Base Sepolia's there");
+    }
+
+    function test_baseSepoliaUniswap() public {
+        SetupTestMarket.Uniswap memory uniswap = testMarket.baseSepoliaUniswap();
+        assertEq(uniswap.factory, 0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24);
+        assertEq(uniswap.positionManager, 0x27F971cb582BF9E50F397e4d29a5C7A34f11faA2);
+        assertEq(uniswap.weth, 0x4200000000000000000000000000000000000006);
+        assertEq(testMarket.BASE_SEPOLIA_CHAIN_ID(), 84_532);
+
+        vm.chainId(testMarket.BASE_SEPOLIA_CHAIN_ID());
+        (SetupTestMarket.Uniswap memory resolved, address universalRouter) = testMarket.chainMarket();
+        assertEq(resolved.factory, uniswap.factory);
+        assertEq(universalRouter, 0x492E6456D9528771018DeB9E87ef7750EF184104);
+        vm.chainId(testMarket.SEPOLIA_CHAIN_ID());
+        (resolved, universalRouter) = testMarket.chainMarket();
+        assertEq(resolved.factory, testMarket.SEPOLIA_UNISWAP_V3_FACTORY());
+        assertEq(universalRouter, 0x3A9D48AB9751398BbFa63ad67599Bb04e4BdF98b);
+    }
+
+    function test_baseSepoliaMarketPairsWithUsdAndSeedsWithoutEther() public {
+        vm.chainId(testMarket.BASE_SEPOLIA_CHAIN_ID());
+        SetupTestMarket.Uniswap memory uniswap = _uniswap();
+        address[] memory tokens = testMarket.create(uniswap);
+        SetupTestMarket.Spec[] memory list = testMarket.specs();
+        for (uint256 i = 0; i < list.length; ++i) {
+            address pair = i == 0 ? uniswap.weth : tokens[0];
+            MockUniswapV3Pool pool = _pool(uniswap, tokens[i], pair, list[i].fee);
+            assertTrue(address(pool) != address(0));
+            assertEq(
+                pool.sqrtPriceX96(), testMarket.sqrtPriceX96(tokens[i], pair, list[i].decimals, list[i].pairPerToken)
+            );
+        }
+        vm.deal(DEFAULT_SENDER, 1 ether);
+
+        testMarket.seed(uniswap, tokens, 0.05 ether, 0.01 ether);
+
+        assertEq(DEFAULT_SENDER.balance, 0.95 ether, "only tUSDC's WETH pool takes ether");
+        MockPositionManager positions = MockPositionManager(uniswap.positionManager);
+        assertEq(positions.mints(), list.length);
+        uint256 usdSpent = 0;
+        for (uint256 i = 0; i < list.length; ++i) {
+            INonfungiblePositionManager.MintParams memory p = positions.position(i + 1);
+            address pair = i == 0 ? uniswap.weth : tokens[0];
+            uint256 pairAmount = i == 0 ? 0.05 ether : testMarket.USD_PAIR_AMOUNT();
+            uint256 tokenAmount = Math.mulDiv(pairAmount * 2, 10 ** list[i].decimals, list[i].pairPerToken);
+            bool tokenFirst = tokens[i] < pair;
+            assertEq(p.token0, tokenFirst ? tokens[i] : pair);
+            assertEq(p.token1, tokenFirst ? pair : tokens[i]);
+            assertEq(tokenFirst ? p.amount1Desired : p.amount0Desired, pairAmount);
+            assertEq(tokenFirst ? p.amount0Desired : p.amount1Desired, tokenAmount);
+            usdSpent += i == 0 ? tokenAmount : pairAmount;
+        }
+        assertEq(FaucetToken(tokens[0]).balanceOf(DEFAULT_SENDER), list[0].supply - usdSpent);
+
+        address[] memory entries = new ConfigureWeighted().resolveList(testMarket.whitelist(uniswap.weth, tokens));
+        assertEq(entries.length, 6, "the currencies are not listed");
+        assertEq(entries[0], tokens[2]);
+        assertEq(entries[1], uniswap.weth);
+        for (uint256 i = 2; i < entries.length; ++i) {
+            assertEq(entries[i], tokens[i + 1]);
         }
     }
 
@@ -1045,7 +1350,7 @@ contract ScriptsTest is Test {
             assertTrue(address(pool) != address(0));
             assertEq(
                 pool.sqrtPriceX96(),
-                testMarket.sqrtPriceX96(tokens[i], uniswap.weth, list[i].decimals, list[i].wethPerToken)
+                testMarket.sqrtPriceX96(tokens[i], uniswap.weth, list[i].decimals, list[i].pairPerToken)
             );
         }
     }
@@ -1066,7 +1371,7 @@ contract ScriptsTest is Test {
         for (uint256 i = 0; i < list.length; ++i) {
             INonfungiblePositionManager.MintParams memory p = positions.position(i + 1);
             uint256 wethAmount = i == 0 ? 0.3 ether : 0.1 ether;
-            uint256 tokenAmount = Math.mulDiv(wethAmount * 2, 10 ** list[i].decimals, list[i].wethPerToken);
+            uint256 tokenAmount = Math.mulDiv(wethAmount * 2, 10 ** list[i].decimals, list[i].pairPerToken);
             bool tokenFirst = tokens[i] < uniswap.weth;
             assertEq(p.token0, tokenFirst ? tokens[i] : uniswap.weth);
             assertEq(p.token1, tokenFirst ? uniswap.weth : tokens[i]);
@@ -1088,7 +1393,7 @@ contract ScriptsTest is Test {
         address[] memory tokens = testMarket.create(uniswap);
         SetupTestMarket.Spec[] memory list = testMarket.specs();
         MockUniswapV3Pool pool = _pool(uniswap, tokens[1], list[1].fee);
-        uint160 expected = testMarket.sqrtPriceX96(tokens[1], uniswap.weth, list[1].decimals, list[1].wethPerToken);
+        uint160 expected = testMarket.sqrtPriceX96(tokens[1], uniswap.weth, list[1].decimals, list[1].pairPerToken);
         uint160 moved = expected + expected / 10;
         pool.setSqrtPriceX96(moved);
         vm.deal(DEFAULT_SENDER, 1 ether);
@@ -1132,11 +1437,11 @@ contract ScriptsTest is Test {
     }
 
     function test_setupTestMarketRun_readsEnvironment() public {
-        vm.expectRevert(abi.encodeWithSelector(SetupTestMarket.NotSepolia.selector, block.chainid));
+        vm.expectRevert(abi.encodeWithSelector(SetupTestMarket.NotATestnet.selector, block.chainid));
         testMarket.run();
         assertEq(testMarket.SEPOLIA_CHAIN_ID(), 11_155_111);
         vm.chainId(1);
-        vm.expectRevert(abi.encodeWithSelector(SetupTestMarket.NotSepolia.selector, 1));
+        vm.expectRevert(abi.encodeWithSelector(SetupTestMarket.NotATestnet.selector, 1));
         testMarket.run();
 
         vm.etch(testMarket.SEPOLIA_UNISWAP_V3_FACTORY(), address(new MockUniswapV3Factory()).code);
@@ -1161,6 +1466,23 @@ contract ScriptsTest is Test {
         assertEq(seeded, tokens);
         assertEq(MockPositionManager(testMarket.SEPOLIA_POSITION_MANAGER()).mints(), 4);
         assertEq(DEFAULT_SENDER.balance, 0.65 ether, "0.2 + 3 * 0.05 ether wrapped");
+
+        vm.etch(testMarket.BASE_SEPOLIA_UNISWAP_V3_FACTORY(), address(new MockUniswapV3Factory()).code);
+        vm.etch(testMarket.BASE_SEPOLIA_POSITION_MANAGER(), address(new MockPositionManager()).code);
+        vm.etch(testMarket.BASE_SEPOLIA_WETH(), address(new MockWETH()).code);
+        vm.chainId(testMarket.BASE_SEPOLIA_CHAIN_ID());
+        vm.setEnv("MARKET_MODE", "create");
+        tokens = testMarket.run();
+        assertEq(tokens.length, 7, "Base Sepolia's market");
+        joined = vm.toString(tokens[0]);
+        for (uint256 i = 1; i < tokens.length; ++i) {
+            joined = string.concat(joined, ",", vm.toString(tokens[i]));
+        }
+        vm.setEnv("MARKET_MODE", "seed");
+        vm.setEnv("MARKET_TOKENS", joined);
+        assertEq(testMarket.run(), tokens);
+        assertEq(MockPositionManager(testMarket.BASE_SEPOLIA_POSITION_MANAGER()).mints(), 7);
+        assertEq(DEFAULT_SENDER.balance, 0.45 ether, "0.2 more for tUSDC's WETH pool, the only one there");
 
         vm.setEnv("MARKET_MODE", "upside-down");
         vm.expectRevert(abi.encodeWithSelector(SetupTestMarket.UnknownMode.selector, "upside-down"));

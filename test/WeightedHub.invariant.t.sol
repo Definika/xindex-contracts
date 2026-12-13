@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity ^0.8.24;
 
+import {WeightedMath} from "../src/WeightedMath.sol";
 import {Test} from "forge-std/Test.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {WeightedIndexFactory} from "../src/WeightedIndexFactory.sol";
@@ -16,6 +17,7 @@ import {IBasketBuilder} from "../src/interfaces/IBasketBuilder.sol";
 import {IUniversalRouterSwaps} from "../src/interfaces/IUniversalRouterSwaps.sol";
 import {PathKey} from "../src/libraries/UniswapV4Types.sol";
 import {MockPausableToken} from "./mocks/MockPausableToken.sol";
+import {LocalVenues} from "./LocalVenues.sol";
 
 /// @dev What the handler drives besides the main index: the factory and its owner, the guardian, a second, gated
 ///      index and its creator, and the basket builder.
@@ -59,6 +61,9 @@ contract WeightedHandler is Test {
     /// @dev The last component is pausable, as WBTC, MANA or an Ondo token is: while it is frozen, only paths that do
     ///      not move it may run, and holders still leave through redeemSkipping (RX-57).
     uint256 internal constant FROZEN = 3;
+    /// @dev The tolerance of every quote the handler's roles post with their market prices: wide enough that a fill
+    ///      the market moved under since the start still passes, so the bar decides the handler's fills.
+    uint256 internal constant QUOTE_TOLERANCE = 0.5e18;
     bool public frozen;
     /// @dev A bounded fill delivered more of some component than its bound let it (RX-57).
     bool public boundBroken;
@@ -84,7 +89,8 @@ contract WeightedHandler is Test {
     bool public gateMisjudged;
     uint256 public ghostExecutions;
     bool public shortFillSucceeded;
-    bool public holdOffMisjudged;
+    /// @dev `canStartRebalance` said no when the owner or guardian could start, or a stranger's start went through.
+    bool public startMisjudged;
     bool public previewMisled;
     /// @dev The index's restart rule disagreed with the model, or a start before it went through (RX-46).
     bool public restartMisjudged;
@@ -92,8 +98,8 @@ contract WeightedHandler is Test {
     bool public realizedMisled;
     /// @dev A fill front-run by an issue failed for another reason than its own bound (RX-57).
     bool public frontRunMisjudged;
-    /// @dev Whether the last settlement carried a keep mask, which shortens the next restart (XS-3).
-    bool public lastFillMasked;
+    /// @dev An accepted fill brought in less, at the quote its start posted, than the quote's tolerance allows.
+    bool public quoteBroken;
     /// @dev An accepted fill's gain was under its bar, or the bar was zero.
     bool public gainBroken;
     bool public turnoverBroken;
@@ -534,6 +540,7 @@ contract WeightedHandler is Test {
             bool passThrough = address(comps[i]) == address(payIn);
             budget += passThrough ? need[i] : router.quoteIn(address(payIn), address(comps[i]), need[i]) + 1;
             legs[i] = IUniversalRouterSwaps.MintLeg({
+                localRoute: "",
                 v3Path: passThrough ? bytes("") : _path(address(comps[i]), address(payIn)),
                 v4Path: new PathKey[](0),
                 maxAmountIn: 0
@@ -568,7 +575,7 @@ contract WeightedHandler is Test {
         tokens[0] = token;
         IUniversalRouterSwaps.BurnLeg[] memory legs = new IUniversalRouterSwaps.BurnLeg[](1);
         legs[0] = IUniversalRouterSwaps.BurnLeg({
-            v3Path: _path(token, address(usdc)), v4Path: new PathKey[](0), minAmountOut: 0
+            localRoute: "", v3Path: _path(token, address(usdc)), v4Path: new PathKey[](0), minAmountOut: 0
         });
         IBasketBuilder.SellParams memory p = IBasketBuilder.SellParams({
             tokenOut: address(usdc),
@@ -587,36 +594,23 @@ contract WeightedHandler is Test {
     // rebalancing
     // ---------------------------------------------------------------------
 
-    /// @dev Tries a start a second early, which must fail, then warps to the first moment the caller may start, or up to
-    ///      three days later, and starts. The earliest moment is the model's: the index's 14-day interval after the
-    ///      last settlement, or only MIN_REBALANCE_INTERVAL after one with a keep mask (XS-3, RX-46).
+    /// @dev A start a second early, which must fail, then a warp to the first moment the owner or guardian may
+    ///      start, or up to three days later, and their start, quoted at the market's prices of that moment. The
+    ///      earliest moment is the model's: the index's 14-day interval before its first fill, MIN_REBALANCE_INTERVAL
+    ///      after any fill, whatever its mask (XS-3, RW-3). A stranger's start is refused at every moment.
     function startRebalance(uint256 seed, uint256 maskSeed, bool asGuardian) external {
         (uint256 eta,) = index.pendingRebalance();
         if (eta != 0 && block.timestamp <= eta + index.AUCTION_DURATION()) return;
         uint256 earliest = index.lastRebalance()
-            + (lastFillMasked ? index.MIN_REBALANCE_INTERVAL() : index.config().rebalanceInterval);
+            + (index.rebalanceNonce() == 0 ? index.config().rebalanceInterval : index.MIN_REBALANCE_INTERVAL());
         restartMisjudged = restartMisjudged || index.earliestRebalance() != earliest;
+        address role = asGuardian ? guardian : owner;
         if (block.timestamp < earliest - 1) vm.warp(earliest - 1);
         if (block.timestamp < earliest) {
-            vm.prank(guardian);
-            (bool early,) = address(index).call(abi.encodeWithSignature("startRebalance(uint256)", 0));
-            restartMisjudged = restartMisjudged || early;
+            restartMisjudged = restartMisjudged || _starts(role) || index.canStartRebalance();
+            vm.warp(earliest + bound(seed, 0, 3 days));
         }
-        if (!asGuardian) {
-            uint256 afterExpiry = eta == 0 ? 0 : eta + index.AUCTION_DURATION() + index.REBALANCE_DELAY();
-            uint256 holdOff = Math.max(index.restartAllowedAt(), afterExpiry);
-            // The hold-off's other side: the second before it ends, with the interval over, a stranger is refused and
-            // `canStartRebalance` says so (RZ-32).
-            if (holdOff > earliest && block.timestamp < holdOff) {
-                vm.warp(holdOff - 1);
-                vm.prank(_actor(seed));
-                (bool started,) = address(index).call(abi.encodeWithSignature("startRebalance(uint256)", 0));
-                holdOffMisjudged = holdOffMisjudged || started || index.canStartRebalance();
-            }
-            earliest = Math.max(earliest, holdOff);
-        }
-        if (block.timestamp < earliest) vm.warp(earliest + bound(seed, 0, 3 days));
-        holdOffMisjudged = holdOffMisjudged || (!asGuardian && !index.canStartRebalance());
+        startMisjudged = startMisjudged || !index.canStartRebalance() || _starts(_actor(seed));
 
         uint256 mask = asGuardian ? bound(maskSeed, 0, (1 << comps.length) - 2) : 0;
         // The guardian's recourse while a component is frozen: keep it (RX-57).
@@ -627,8 +621,22 @@ contract WeightedHandler is Test {
             kept += (mask >> i) & 1;
         }
         if (comps.length - kept < 2) mask = 0;
-        vm.prank(asGuardian ? guardian : _actor(seed));
-        index.startRebalance(mask);
+        uint256[] memory quote = new uint256[](comps.length);
+        for (uint256 i = 0; i < comps.length; ++i) {
+            quote[i] = _quote(i);
+        }
+        vm.prank(role);
+        index.startRebalance(mask, quote, QUOTE_TOLERANCE);
+    }
+
+    /// @dev Whether a start by `who` goes through now.
+    function _starts(address who) internal returns (bool started) {
+        uint256[] memory quote = new uint256[](comps.length);
+        for (uint256 i = 0; i < comps.length; ++i) {
+            quote[i] = _quote(i);
+        }
+        vm.prank(who);
+        (started,) = address(index).call(abi.encodeCall(index.startRebalance, (0, quote, QUOTE_TOLERANCE)));
     }
 
     function cancelRebalance() external {
@@ -709,7 +717,9 @@ contract WeightedHandler is Test {
         } catch (bytes memory reason) {
             bytes4 why = bytes4(reason);
             nothingMisjudged = nothingMisjudged
-                || (why != IWeightedHub.GainBelowBar.selector && why != IWeightedHub.NothingToRebalance.selector);
+                || (why != IWeightedHub.GainBelowBar.selector
+                    && why != IWeightedHub.NothingToRebalance.selector
+                    && why != IWeightedHub.BelowQuote.selector);
             return (false, fill, out, in_);
         }
     }
@@ -723,13 +733,14 @@ contract WeightedHandler is Test {
         uint256 held = _recipientsHold();
         uint256 supply = index.totalSupply();
         uint256 streaming = _streamingFee();
-        (, uint256 keepMask) = index.pendingRebalance();
+        uint256[] memory recordedBefore = index.recordedUnits();
+        (uint256[] memory quote, uint256 tolerance) = index.rebalanceQuote();
         uint256[] memory before = _balances();
         executor.setMode(MockWeightedExecutor.Mode.Honest);
         if (bounded) executor.executeBounded(index, fill, "", in_);
         else executor.execute(index, fill, "");
         ++ghostExecutions;
-        lastFillMasked = keepMask != 0;
+        _checkQuote(recordedBefore, fill, quote, tolerance);
         // What the fill moved, measured on the index's balances: exactly the preview's amounts (RX-56).
         uint256[] memory afterFill = _balances();
         for (uint256 i = 0; i < comps.length; ++i) {
@@ -746,6 +757,20 @@ contract WeightedHandler is Test {
             previewMisled = previewMisled || afterwards[i] != Math.mulDiv(fill[i], scale, WAD) || fill[i] == 0;
         }
         _recorded = fill;
+    }
+
+    /// @dev An accepted fill brings in, at the quote its start posted, at least what it takes out less the quote's
+    ///      tolerance, counted on the recorded units the fill changed.
+    function _checkQuote(uint256[] memory current, uint256[] memory next, uint256[] memory quote, uint256 tolerance)
+        internal
+    {
+        uint256 valueIn = 0;
+        uint256 valueOut = 0;
+        for (uint256 i = 0; i < current.length; ++i) {
+            if (next[i] > current[i]) valueIn += quote[i] * (next[i] - current[i]);
+            else valueOut += quote[i] * (current[i] - next[i]);
+        }
+        quoteBroken = quoteBroken || valueIn < Math.mulDiv(valueOut, WAD - tolerance, WAD, Math.Rounding.Ceil);
     }
 
     /// @dev What leaves of each component is at most MAX_TURNOVER of its backing, and no component more than doubles
@@ -796,7 +821,8 @@ contract WeightedHandler is Test {
 
         // In the same block, so the fill accrues nothing more. The units are the executor's, whatever the supply: the
         // issue moved only the amounts they come to, which the quote's bound.
-        (, uint256 keepMask) = index.pendingRebalance();
+        uint256[] memory recordedBefore = index.recordedUnits();
+        (uint256[] memory quote, uint256 tolerance) = index.rebalanceQuote();
         executor.setMode(MockWeightedExecutor.Mode.Honest);
         (bool settled, bytes memory reason) =
             address(executor).call(abi.encodeCall(MockWeightedExecutor.executeBounded, (index, fill, "", in_)));
@@ -805,7 +831,7 @@ contract WeightedHandler is Test {
             return;
         }
         ++ghostExecutions;
-        lastFillMasked = keepMask != 0;
+        _checkQuote(recordedBefore, fill, quote, tolerance);
         _recorded = fill;
         // A bounded fill delivers no more of any component than its bound (DA-13, RX-57).
         uint256[] memory delivered = executor.lastAmountsIn();
@@ -855,7 +881,7 @@ contract WeightedHubInvariantTest is Test {
         vm.warp(1_800_000_000);
         address owner = makeAddr("owner");
         address guardian = makeAddr("guardian");
-        factory = new WeightedIndexFactory(owner, guardian);
+        factory = new WeightedIndexFactory(owner, guardian, address(new WeightedMath()));
         // This contract creates both indexes, then hands each creator role to an account that was never approved.
         vm.prank(owner);
         factory.setApprovedCreator(address(this), true);
@@ -875,13 +901,9 @@ contract WeightedHubInvariantTest is Test {
         IWeightedIndexFactory.ComponentSpec[] memory specs = new IWeightedIndexFactory.ComponentSpec[](4);
         for (uint256 i = 0; i < comps.length; ++i) {
             vm.prank(owner);
-            factory.proposeListing(address(comps[i]));
+            factory.listToken(address(comps[i]));
             specs[i] =
                 IWeightedIndexFactory.ComponentSpec({token: address(comps[i]), weight: weights[i], units: units[i]});
-        }
-        vm.warp(block.timestamp + factory.LISTING_DELAY());
-        for (uint256 i = 0; i < comps.length; ++i) {
-            factory.executeListing(address(comps[i]));
         }
         // The creator's caps and the platform's, with half of the platform's mint fee to a referrer, so every fee
         // path carries value under the invariants: 100 and 25 bps on every issue and redeem, 500 and 100 bps a year.
@@ -941,7 +963,9 @@ contract WeightedHubInvariantTest is Test {
         // enough for any buy or sale the handler makes (RX-57).
         usdc = new MockERC20("USDC", "USDC", 6);
         // The builder's two stablecoins are USDC and the USD component, which a buy then passes through (RX-57).
-        builder = new BasketBuilder(IIndexFactory(address(factory)), router, address(usdc), address(comps[2]));
+        builder = new BasketBuilder(
+            IIndexFactory(address(factory)), router, LocalVenues.none(), address(usdc), address(comps[2])
+        );
         uint256[4] memory usd = [uint256(60_000e18), 2000e18, 1e18, 0.5e18];
         for (uint256 i = 0; i < comps.length; ++i) {
             router.setPrice(address(comps[i]), usd[i], comps[i].decimals());
@@ -1016,7 +1040,7 @@ contract WeightedHubInvariantTest is Test {
         handler.executeRebalance(4 hours, false);
         assertEq(index.rebalanceNonce(), 1);
 
-        // After a cancel, strangers wait out the hold-off, which the handler warps past.
+        // After a cancel, the owner restarts at once.
         handler.startRebalance(0, 0, false);
         handler.cancelRebalance();
         handler.startRebalance(0, 0, false);
@@ -1181,7 +1205,7 @@ contract WeightedHubInvariantTest is Test {
         (, keepMask) = index.pendingRebalance();
         assertEq(keepMask, 0, "a mask leaving one component moving is dropped");
         assertFalse(handler.restartMisjudged());
-        assertFalse(handler.holdOffMisjudged());
+        assertFalse(handler.startMisjudged());
     }
 
     function invariant_everyComponentBackedIncludingClaims() public view {
@@ -1257,7 +1281,8 @@ contract WeightedHubInvariantTest is Test {
     function invariant_rebalanceBookkeeping() public view {
         assertEq(index.rebalanceNonce(), handler.ghostExecutions(), "the nonce counts executed rebalances");
         assertFalse(handler.shortFillSucceeded(), "a short fill never settles, whatever surplus the index holds");
-        assertFalse(handler.holdOffMisjudged(), "canStartRebalance says when a stranger may start");
+        assertFalse(handler.startMisjudged(), "canStartRebalance says when the roles may start; no stranger starts");
+        assertFalse(handler.quoteBroken(), "every accepted fill clears its start's quote");
         assertFalse(handler.restartMisjudged(), "the restart rule is the model's, and no start beats it (XS-3, RX-46)");
         assertFalse(handler.realizedMisled(), "a fill moves exactly its preview's amounts (RX-56)");
         assertFalse(handler.frontRunMisjudged(), "a front-run fill fits its bound or stops at it (RX-57)");

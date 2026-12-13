@@ -24,7 +24,7 @@ contract MockHubFactory {
         returns (WeightedHub index)
     {
         index = WeightedHub(Clones.clone(address(IMPLEMENTATION)));
-        index.initialize("Mock", "MOCK", inits, cfg);
+        index.initialize("Mock", "MOCK", inits, cfg, IWeightedHub.FirstIssue(address(0), 0, address(0)));
     }
 
     function set(bool allowed_, address creator_, address platform_) external {

@@ -9,26 +9,34 @@ tab, choose **Report a vulnerability**.
 
 Xindex has not been audited externally yet. An external audit comes before any mainnet deployment.
 
-Internal reviews of the current design:
+The team has run the internal reviews below. Their reports are not public: they are kept in the team's private
+repository with the design records. Each finding is fixed or recorded as a known limitation
+([docs/known-limitations.md](docs/known-limitations.md)), and every testable finding keeps a regression test named
+after its id, so `grep -rn RX8 test/` finds the test for RX-8.
 
-| Review | Report |
+| Review | Finding ids |
 |---|---|
-| v5 design review | [audit/2026-10-05-v5-review.md](audit/2026-10-05-v5-review.md) |
-| v5 logic review | [audit/2026-10-07-v5-logic-review.md](audit/2026-10-07-v5-logic-review.md) |
-| Security audit | [audit/2026-10-13-security-audit.md](audit/2026-10-13-security-audit.md) |
-| Security audit of the fee, cadence and builder engine | [audit/2026-10-16-security-audit.md](audit/2026-10-16-security-audit.md) |
-| Red team | [audit/2026-10-18-red-team.md](audit/2026-10-18-red-team.md) |
-| Keeper restock review | [audit/2026-10-25-restock-review.md](audit/2026-10-25-restock-review.md) |
-| Skills audit | [audit/2026-10-25-skills-audit-port.md](audit/2026-10-25-skills-audit-port.md) |
-| Red team of the oracle-free rebalance | [audit/2026-11-14-red-team.md](audit/2026-11-14-red-team.md) |
+| v5 design review | `V5-…` |
+| v5 logic review | `V5R-…` |
+| Security audit | `CF-…` |
+| Security audit of the fee, cadence and builder engine | `XS-…` |
+| Red team | `RX-…` |
+| Review of the rebalance | `RB-…` |
+| Review of the request filler, the preview and the gated referrer | `AU-…` |
+| Two red teams of the contracts and the keeper | `RY-…`, `RZ-…` |
+| Skills audit | `A7-…`, `A1a-…` |
+| Red team of the oracle-free rebalance | `RW-…` |
+| Consolidated audit | `CA-…` |
+| Attack replays against past DeFi hacks | `HK-…` |
 
-Each finding is fixed or recorded as a known limitation ([docs/known-limitations.md](docs/known-limitations.md)). Every
-testable finding keeps a regression test named after its id, so `grep -r RX8 test/` finds the test for RX-8. Reviews
-of earlier designs, and the records of what each redesign retired, are in [audit/](audit/).
+Findings in the keeper, which is not published here, keep their tests in the private repository. Ids whose mechanism a
+later design removed have no test in this repository.
 
 ## Guarantees the tests hold
 
 - The backing invariant: every component's balance covers the shares' backing plus open claims.
 - Issue, redeem, `redeemSkipping` and claims never read a price.
+- Only the factory's owner or guardian starts a rebalance, every start carries their quote, and a fill must clear
+  both the bar on units and the quote.
 - 100% line, statement, branch and function coverage on every file, fuzz and invariant suites, and mainnet fork tests.
 - Static analysis with Aderyn, Wake and Foundry's linter reports nothing on `src/`.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity ^0.8.24;
 
+import {WeightedMath} from "../../src/WeightedMath.sol";
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
@@ -16,6 +17,7 @@ import {IIndexHub} from "../../src/interfaces/IIndexHub.sol";
 import {IRebalanceExecutor} from "../../src/interfaces/IRebalanceExecutor.sol";
 import {IUniversalRouterSwaps} from "../../src/interfaces/IUniversalRouterSwaps.sol";
 import {IXindexErrors} from "../../src/interfaces/IXindexErrors.sol";
+import {IWeightedHub} from "../../src/interfaces/IWeightedHub.sol";
 import {PathKey} from "../../src/libraries/UniswapV4Types.sol";
 import {CheckToken} from "../../script/CheckToken.s.sol";
 import {ConfigureWeighted} from "../../script/ConfigureWeighted.s.sol";
@@ -29,6 +31,13 @@ interface IRouterImmutables {
     function poolManager() external view returns (address);
 }
 
+/// @notice The guardian's Safe as the deploy checks read it: a contract that answers a threshold of two (CA-M4).
+contract GuardianSafe {
+    function getThreshold() external pure returns (uint256) {
+        return 2;
+    }
+}
+
 /// @notice Checks the scripts' `BnbChainAddresses` against BNB Chain, as `MainnetAddresses.fork.t.sol` checks
 ///         Ethereum's: tokens by symbol and decimals, the router, the PoolManager and Uniswap's V3 factory by their
 ///         runtime code hashes, the BNB Chain list listed on a fresh factory and through `CheckToken`, a whole
@@ -39,23 +48,29 @@ interface IRouterImmutables {
 contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
     using SafeERC20 for IERC20;
 
-    /// @dev Runtime code hashes read on BNB Chain on 2026-10-07 at block 126,305,003 and again on 2026-11-13. The
+    /// @dev Runtime code hashes read on BNB Chain at block 126,305,003 and again at the pin. The
     ///      router has no proxy and its immutables are part of its code, so the hash is the build and its wiring; the
     ///      build is Ethereum's but for those immutables.
     bytes32 constant UNIVERSAL_ROUTER_CODEHASH = 0x4899c516cf2f0b82251ab88630a9b326d1a2668855c553f9f5a0ea2de993e63b;
     bytes32 constant POOL_MANAGER_CODEHASH = 0x48752321ee7abf0d2a17c30679df9a1ddd14dc75d28b26e2509b76396145a005;
     bytes32 constant UNISWAP_V3_FACTORY_CODEHASH = 0x34b1009d0f004e58da791225992645e2df7697ac71ac89dc5e80469c4ef7e322;
+    /// @dev PancakeSwap's Infinity Universal Router, the chain's own DEX beside Uniswap: no proxy, its
+    ///      immutables in its code, read and matching its verified source (Sourcify, exact match).
+    bytes32 constant PANCAKE_ROUTER_CODEHASH = 0x475a0fac42fef6f5939a066498de529e7b79906eccfbb147ace899c8d21a898b;
     /// @dev Ethereum's router, by its runtime code: `MainnetAddresses.fork.t.sol` pins the same hash on Ethereum.
     bytes32 constant ETHEREUM_ROUTER_CODEHASH = 0x6a5f46971b50c6e1b7eef97902311444e479d734e4f80ad88367783cf373fe7f;
     /// @dev Block the fork pins to; BNB_FORK_BLOCK overrides it for a non-archive RPC that only serves recent state.
-    uint256 constant FORK_BLOCK = 133_361_996;
+    ///      It follows every Ondo token the list names, ANTon the last (first active at block 135,500,512).
+    uint256 constant FORK_BLOCK = 135_655_351;
 
     uint24 constant F500 = 500;
 
-    // 0.01 BNB + 0.0001 BTCB + 0.001 ETH per index token
+    // 0.01 BNB + 0.0001 BTCB + 0.001 ETH per share of the three-coin index, about $20 at the pin
     uint256 constant U_WBNB = 1e16;
     uint256 constant U_BTCB = 1e14;
     uint256 constant U_ETH = 1e15;
+    /// @dev Three CAKE a share beside U_WBNB: about half and half at the pin.
+    uint256 constant U_CAKE = 3e18;
 
     address alice = makeAddr("alice");
 
@@ -101,6 +116,360 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
         _assertToken(B.ATOM, "ATOM", 18);
         _assertToken(B.ASTER, "ASTER", 18);
         _assertToken(B.STABLE, "STABLE", 18);
+        _assertToken(B.CAKE, "Cake", 18);
+        _assertToken(B.AAPLON, "AAPLon", 18);
+        _assertToken(B.MSFTON, "MSFTon", 18);
+        _assertToken(B.NVDAON, "NVDAon", 18);
+        _assertToken(B.GOOGLON, "GOOGLon", 18);
+        _assertToken(B.GOOGON, "GOOGon", 18);
+        _assertToken(B.AMZNON, "AMZNon", 18);
+        _assertToken(B.SPCXON, "SPCXon", 18);
+        _assertToken(B.TSMON, "TSMon", 18);
+        _assertToken(B.AVGOON, "AVGOon", 18);
+        _assertToken(B.METAON, "METAon", 18);
+        _assertToken(B.TSLAON, "TSLAon", 18);
+        _assertToken(B.LLYON, "LLYon", 18);
+        _assertToken(B.WMTON, "WMTon", 18);
+        _assertToken(B.SKHYON, "SKHYon", 18);
+        _assertToken(B.JPMON, "JPMon", 18);
+        _assertToken(B.IVVON, "IVVon", 18);
+        _assertToken(B.MUON, "MUon", 18);
+        _assertToken(B.AMDON, "AMDon", 18);
+        _assertToken(B.SPYON, "SPYon", 18);
+        _assertToken(B.VON, "Von", 18);
+        _assertToken(B.VTION, "VTIon", 18);
+        _assertToken(B.XOMON, "XOMon", 18);
+        _assertToken(B.JNJON, "JNJon", 18);
+        _assertToken(B.MAON, "MAon", 18);
+        _assertToken(B.ASMLON, "ASMLon", 18);
+        _assertToken(B.ABBVON, "ABBVon", 18);
+        _assertToken(B.COSTON, "COSTon", 18);
+        _assertToken(B.QQQON, "QQQon", 18);
+        _assertToken(B.KOON, "KOon", 18);
+        _assertToken(B.CVXON, "CVXon", 18);
+        _assertToken(B.PGON, "PGon", 18);
+        _assertToken(B.PLTRON, "PLTRon", 18);
+        _assertToken(B.CSCOON, "CSCOon", 18);
+        _assertToken(B.ORCLON, "ORCLon", 18);
+        _assertToken(B.GEON, "GEon", 18);
+        _assertToken(B.BACON, "BACon", 18);
+        _assertToken(B.HDON, "HDon", 18);
+        _assertToken(B.MRKON, "MRKon", 18);
+        _assertToken(B.INTCON, "INTCon", 18);
+        _assertToken(B.UNHON, "UNHon", 18);
+        _assertToken(B.PANWON, "PANWon", 18);
+        _assertToken(B.AMATON, "AMATon", 18);
+        _assertToken(B.LRCXON, "LRCXon", 18);
+        _assertToken(B.TXNON, "TXNon", 18);
+        _assertToken(B.RTXON, "RTXon", 18);
+        _assertToken(B.TMOON, "TMOon", 18);
+        _assertToken(B.CRWDON, "CRWDon", 18);
+        _assertToken(B.CATON, "CATon", 18);
+        _assertToken(B.GSON, "GSon", 18);
+        _assertToken(B.ANETON, "ANETon", 18);
+        _assertToken(B.NFLXON, "NFLXon", 18);
+        _assertToken(B.WFCON, "WFCon", 18);
+        _assertToken(B.SAPON, "SAPon", 18);
+        _assertToken(B.AMGNON, "AMGNon", 18);
+        _assertToken(B.LINON, "LINon", 18);
+        _assertToken(B.IBMON, "IBMon", 18);
+        _assertToken(B.BABAON, "BABAon", 18);
+        _assertToken(B.AXPON, "AXPon", 18);
+        _assertToken(B.DISON, "DISon", 18);
+        _assertToken(B.GEVON, "GEVon", 18);
+        _assertToken(B.DELLON, "DELLon", 18);
+        _assertToken(B.ARMON, "ARMon", 18);
+        _assertToken(B.CON, "Con", 18);
+        _assertToken(B.APHON, "APHon", 18);
+        _assertToken(B.MCDON, "MCDon", 18);
+        _assertToken(B.KLACON, "KLACon", 18);
+        _assertToken(B.PEPON, "PEPon", 18);
+        _assertToken(B.VTVON, "VTVon", 18);
+        _assertToken(B.VZON, "VZon", 18);
+        _assertToken(B.ADION, "ADIon", 18);
+        _assertToken(B.IEFAON, "IEFAon", 18);
+        _assertToken(B.ABTON, "ABTon", 18);
+        _assertToken(B.BLKON, "BLKon", 18);
+        _assertToken(B.QCOMON, "QCOMon", 18);
+        _assertToken(B.SHOPON, "SHOPon", 18);
+        _assertToken(B.NEEON, "NEEon", 18);
+        _assertToken(B.UNPON, "UNPon", 18);
+        _assertToken(B.NVOON, "NVOon", 18);
+        _assertToken(B.TMUSON, "TMUSon", 18);
+        _assertToken(B.DEON, "DEon", 18);
+        _assertToken(B.SCHWON, "SCHWon", 18);
+        _assertToken(B.COPON, "COPon", 18);
+        _assertToken(B.PFEON, "PFEon", 18);
+        _assertToken(B.CRMON, "CRMon", 18);
+        _assertToken(B.TON, "Ton", 18);
+        _assertToken(B.ISRGON, "ISRGon", 18);
+        _assertToken(B.AGGON, "AGGon", 18);
+        _assertToken(B.IEMGON, "IEMGon", 18);
+        _assertToken(B.UBERON, "UBERon", 18);
+        _assertToken(B.VRTXON, "VRTXon", 18);
+        _assertToken(B.LMTON, "LMTon", 18);
+        _assertToken(B.MRVLON, "MRVLon", 18);
+        _assertToken(B.ETNON, "ETNon", 18);
+        _assertToken(B.ACNON, "ACNon", 18);
+        _assertToken(B.SPGION, "SPGIon", 18);
+        _assertToken(B.APPON, "APPon", 18);
+        _assertToken(B.BAON, "BAon", 18);
+        _assertToken(B.STXON, "STXon", 18);
+        _assertToken(B.SCCOON, "SCCOon", 18);
+        _assertToken(B.PDDON, "PDDon", 18);
+        _assertToken(B.GLDON, "GLDon", 18);
+        _assertToken(B.LOWON, "LOWon", 18);
+        _assertToken(B.SPOTON, "SPOTon", 18);
+        _assertToken(B.SBUXON, "SBUXon", 18);
+        _assertToken(B.IJHON, "IJHon", 18);
+        _assertToken(B.SGOVON, "SGOVon", 18);
+        _assertToken(B.WDCON, "WDCon", 18);
+        _assertToken(B.SNDKON, "SNDKon", 18);
+        _assertToken(B.IWFON, "IWFon", 18);
+        _assertToken(B.NETON, "NETon", 18);
+        _assertToken(B.COFON, "COFon", 18);
+        _assertToken(B.SOON, "SOon", 18);
+        _assertToken(B.PBRON, "PBRon", 18);
+        _assertToken(B.NEMON, "NEMon", 18);
+        _assertToken(B.ABNBON, "ABNBon", 18);
+        _assertToken(B.ENBON, "ENBon", 18);
+        _assertToken(B.EQIXON, "EQIXon", 18);
+        _assertToken(B.SNOWON, "SNOWon", 18);
+        _assertToken(B.REGNON, "REGNon", 18);
+        _assertToken(B.NOWON, "NOWon", 18);
+        _assertToken(B.GLWON, "GLWon", 18);
+        _assertToken(B.WMON, "WMon", 18);
+        _assertToken(B.GDON, "GDon", 18);
+        _assertToken(B.ITOTON, "ITOTon", 18);
+        _assertToken(B.CEGON, "CEGon", 18);
+        _assertToken(B.PWRON, "PWRon", 18);
+        _assertToken(B.TTON, "TTon", 18);
+        _assertToken(B.EMRON, "EMRon", 18);
+        _assertToken(B.ADBEON, "ADBEon", 18);
+        _assertToken(B.INTUON, "INTUon", 18);
+        _assertToken(B.WMBON, "WMBon", 18);
+        _assertToken(B.CVNAON, "CVNAon", 18);
+        _assertToken(B.MRNAON, "MRNAon", 18);
+        _assertToken(B.NOCON, "NOCon", 18);
+        _assertToken(B.VRTON, "VRTon", 18);
+        _assertToken(B.EFAON, "EFAon", 18);
+        _assertToken(B.IWMON, "IWMon", 18);
+        _assertToken(B.FCXON, "FCXon", 18);
+        _assertToken(B.SLBON, "SLBon", 18);
+        _assertToken(B.DASHON, "DASHon", 18);
+        _assertToken(B.APOON, "APOon", 18);
+        _assertToken(B.MELION, "MELIon", 18);
+        _assertToken(B.NTESON, "NTESon", 18);
+        _assertToken(B.HOODON, "HOODon", 18);
+        _assertToken(B.HPEON, "HPEon", 18);
+        _assertToken(B.TELON, "TELon", 18);
+        _assertToken(B.NUEON, "NUEon", 18);
+        _assertToken(B.IAUON, "IAUon", 18);
+        _assertToken(B.AMEON, "AMEon", 18);
+        _assertToken(B.OXYON, "OXYon", 18);
+        _assertToken(B.BEON, "BEon", 18);
+        _assertToken(B.NKEON, "NKEon", 18);
+        _assertToken(B.LITEON, "LITEon", 18);
+        _assertToken(B.KEYSON, "KEYSon", 18);
+        _assertToken(B.IBITON, "IBITon", 18);
+        _assertToken(B.BILON, "BILon", 18);
+        _assertToken(B.PYPLON, "PYPLon", 18);
+        _assertToken(B.TLTON, "TLTon", 18);
+        _assertToken(B.XYZON, "XYZon", 18);
+        _assertToken(B.CMGON, "CMGon", 18);
+        _assertToken(B.FON, "Fon", 18);
+        _assertToken(B.COHRON, "COHRon", 18);
+        _assertToken(B.NOKON, "NOKon", 18);
+        _assertToken(B.NTRAON, "NTRAon", 18);
+        _assertToken(B.IEFON, "IEFon", 18);
+        _assertToken(B.VSTON, "VSTon", 18);
+        _assertToken(B.ROKON, "ROKon", 18);
+        _assertToken(B.SOXXON, "SOXXon", 18);
+        _assertToken(B.DYNFON, "DYNFon", 18);
+        _assertToken(B.STMON, "STMon", 18);
+        _assertToken(B.TTWOON, "TTWOon", 18);
+        _assertToken(B.CIENON, "CIENon", 18);
+        _assertToken(B.ALABON, "ALABon", 18);
+        _assertToken(B.MSTRON, "MSTRon", 18);
+        _assertToken(B.VNQON, "VNQon", 18);
+        _assertToken(B.TERON, "TERon", 18);
+        _assertToken(B.RKLBON, "RKLBon", 18);
+        _assertToken(B.UMCON, "UMCon", 18);
+        _assertToken(B.JDON, "JDon", 18);
+        _assertToken(B.JAAAON, "JAAAon", 18);
+        _assertToken(B.CLSON, "CLSon", 18);
+        _assertToken(B.STLDON, "STLDon", 18);
+        _assertToken(B.EQTON, "EQTon", 18);
+        _assertToken(B.NBISON, "NBISon", 18);
+        _assertToken(B.INSMON, "INSMon", 18);
+        _assertToken(B.PCGON, "PCGon", 18);
+        _assertToken(B.COINON, "COINon", 18);
+        _assertToken(B.TQQQON, "TQQQon", 18);
+        _assertToken(B.EFVON, "EFVon", 18);
+        _assertToken(B.FLEXON, "FLEXon", 18);
+        _assertToken(B.SHYON, "SHYon", 18);
+        _assertToken(B.VRSNON, "VRSNon", 18);
+        _assertToken(B.CCJON, "CCJon", 18);
+        _assertToken(B.CRWVON, "CRWVon", 18);
+        _assertToken(B.TCOMON, "TCOMon", 18);
+        _assertToken(B.EEMON, "EEMon", 18);
+        _assertToken(B.ONON, "ONon", 18);
+        _assertToken(B.HALON, "HALon", 18);
+        _assertToken(B.CPNGON, "CPNGon", 18);
+        _assertToken(B.JBLON, "JBLon", 18);
+        _assertToken(B.BIDUON, "BIDUon", 18);
+        _assertToken(B.CRDOON, "CRDOon", 18);
+        _assertToken(B.CBRSON, "CBRSon", 18);
+        _assertToken(B.SLVON, "SLVon", 18);
+        _assertToken(B.HUBBON, "HUBBon", 18);
+        _assertToken(B.IYWON, "IYWon", 18);
+        _assertToken(B.EWJON, "EWJon", 18);
+        _assertToken(B.GFSON, "GFSon", 18);
+        _assertToken(B.ENTGON, "ENTGon", 18);
+        _assertToken(B.USFRON, "USFRon", 18);
+        _assertToken(B.EWYON, "EWYon", 18);
+        _assertToken(B.SWKSON, "SWKSon", 18);
+        _assertToken(B.SOFION, "SOFIon", 18);
+        _assertToken(B.HYGON, "HYGon", 18);
+        _assertToken(B.NVTON, "NVTon", 18);
+        _assertToken(B.RDDTON, "RDDTon", 18);
+        _assertToken(B.MTSION, "MTSIon", 18);
+        _assertToken(B.RIVNON, "RIVNon", 18);
+        _assertToken(B.LSCCON, "LSCCon", 18);
+        _assertToken(B.SMCION, "SMCIon", 18);
+        _assertToken(B.TLNON, "TLNon", 18);
+        _assertToken(B.WCCON, "WCCon", 18);
+        _assertToken(B.TSEMON, "TSEMon", 18);
+        _assertToken(B.LECOON, "LECOon", 18);
+        _assertToken(B.MKSION, "MKSIon", 18);
+        _assertToken(B.TIPON, "TIPon", 18);
+        _assertToken(B.CRCLON, "CRCLon", 18);
+        _assertToken(B.MTZON, "MTZon", 18);
+        _assertToken(B.IWNON, "IWNon", 18);
+        _assertToken(B.GMEON, "GMEon", 18);
+        _assertToken(B.SOXLON, "SOXLon", 18);
+        _assertToken(B.PAVEON, "PAVEon", 18);
+        _assertToken(B.FUTUON, "FUTUon", 18);
+        _assertToken(B.IGVON, "IGVon", 18);
+        _assertToken(B.GRABON, "GRABon", 18);
+        _assertToken(B.GNRCON, "GNRCon", 18);
+        _assertToken(B.FNON, "FNon", 18);
+        _assertToken(B.ITAON, "ITAon", 18);
+        _assertToken(B.HIION, "HIIon", 18);
+        _assertToken(B.IONQON, "IONQon", 18);
+        _assertToken(B.LION, "LIon", 18);
+        _assertToken(B.ALBON, "ALBon", 18);
+        _assertToken(B.ONTOON, "ONTOon", 18);
+        _assertToken(B.PINSON, "PINSon", 18);
+        _assertToken(B.NVMION, "NVMIon", 18);
+        _assertToken(B.BMNRON, "BMNRon", 18);
+        _assertToken(B.SNAPON, "SNAPon", 18);
+        _assertToken(B.FIGON, "FIGon", 18);
+        _assertToken(B.AIQON, "AIQon", 18);
+        _assertToken(B.AMKRON, "AMKRon", 18);
+        _assertToken(B.AALON, "AALon", 18);
+        _assertToken(B.RMBSON, "RMBSon", 18);
+        _assertToken(B.OSCRON, "OSCRon", 18);
+        _assertToken(B.TWSTON, "TWSTon", 18);
+        _assertToken(B.EWZON, "EWZon", 18);
+        _assertToken(B.ASTSON, "ASTSon", 18);
+        _assertToken(B.AURON, "AURon", 18);
+        _assertToken(B.TTMION, "TTMIon", 18);
+        _assertToken(B.HUTON, "HUTon", 18);
+        _assertToken(B.VICRON, "VICRon", 18);
+        _assertToken(B.INDAON, "INDAon", 18);
+        _assertToken(B.CLFON, "CLFon", 18);
+        _assertToken(B.NIOON, "NIOon", 18);
+        _assertToken(B.RIOTON, "RIOTon", 18);
+        _assertToken(B.MPON, "MPon", 18);
+        _assertToken(B.FORMON, "FORMon", 18);
+        _assertToken(B.IRENON, "IRENon", 18);
+        _assertToken(B.WULFON, "WULFon", 18);
+        _assertToken(B.FPSON, "FPSon", 18);
+        _assertToken(B.FIGRON, "FIGRon", 18);
+        _assertToken(B.POWLON, "POWLon", 18);
+        _assertToken(B.SHLDON, "SHLDon", 18);
+        _assertToken(B.AGON, "AGon", 18);
+        _assertToken(B.CAION, "CAIon", 18);
+        _assertToken(B.ETHAON, "ETHAon", 18);
+        _assertToken(B.COPXON, "COPXon", 18);
+        _assertToken(B.CORZON, "CORZon", 18);
+        _assertToken(B.BILION, "BILIon", 18);
+        _assertToken(B.MXLON, "MXLon", 18);
+        _assertToken(B.APLDON, "APLDon", 18);
+        _assertToken(B.PLON, "PLon", 18);
+        _assertToken(B.KWEBON, "KWEBon", 18);
+        _assertToken(B.OKLOON, "OKLOon", 18);
+        _assertToken(B.URAON, "URAon", 18);
+        _assertToken(B.VSHON, "VSHon", 18);
+        _assertToken(B.HIMSON, "HIMSon", 18);
+        _assertToken(B.AAOION, "AAOIon", 18);
+        _assertToken(B.FXION, "FXIon", 18);
+        _assertToken(B.PRIMON, "PRIMon", 18);
+        _assertToken(B.CIFRON, "CIFRon", 18);
+        _assertToken(B.ENPHON, "ENPHon", 18);
+        _assertToken(B.BLSHON, "BLSHon", 18);
+        _assertToken(B.QBTSON, "QBTSon", 18);
+        _assertToken(B.UECON, "UECon", 18);
+        _assertToken(B.RGTION, "RGTIon", 18);
+        _assertToken(B.BOTZON, "BOTZon", 18);
+        _assertToken(B.PENGON, "PENGon", 18);
+        _assertToken(B.ONDSON, "ONDSon", 18);
+        _assertToken(B.AMCON, "AMCon", 18);
+        _assertToken(B.USARON, "USARon", 18);
+        _assertToken(B.SOXQON, "SOXQon", 18);
+        _assertToken(B.GRNDON, "GRNDon", 18);
+        _assertToken(B.ACHRON, "ACHRon", 18);
+        _assertToken(B.MARAON, "MARAon", 18);
+        _assertToken(B.GLXYON, "GLXYon", 18);
+        _assertToken(B.AXTION, "AXTIon", 18);
+        _assertToken(B.OUSTON, "OUSTon", 18);
+        _assertToken(B.NVTSON, "NVTSon", 18);
+        _assertToken(B.USOON, "USOon", 18);
+        _assertToken(B.SQQQON, "SQQQon", 18);
+        _assertToken(B.RXRXON, "RXRXon", 18);
+        _assertToken(B.SOXSON, "SOXSon", 18);
+        _assertToken(B.LUNRON, "LUNRon", 18);
+        _assertToken(B.OIHON, "OIHon", 18);
+        _assertToken(B.RDWON, "RDWon", 18);
+        _assertToken(B.PURRON, "PURRon", 18);
+        _assertToken(B.DNNON, "DNNon", 18);
+        _assertToken(B.AION, "AIon", 18);
+        _assertToken(B.AEHRON, "AEHRon", 18);
+        _assertToken(B.WENON, "WENon", 18);
+        _assertToken(B.PPLTON, "PPLTon", 18);
+        _assertToken(B.SMRON, "SMRon", 18);
+        _assertToken(B.URNMON, "URNMon", 18);
+        _assertToken(B.UUUUON, "UUUUon", 18);
+        _assertToken(B.SOUNON, "SOUNon", 18);
+        _assertToken(B.PLUGON, "PLUGon", 18);
+        _assertToken(B.IGEBON, "IGEBon", 18);
+        _assertToken(B.SEDGON, "SEDGon", 18);
+        _assertToken(B.WOLFON, "WOLFon", 18);
+        _assertToken(B.OPENON, "OPENon", 18);
+        _assertToken(B.QUBTON, "QUBTon", 18);
+        _assertToken(B.KEELON, "KEELon", 18);
+        _assertToken(B.INODON, "INODon", 18);
+        _assertToken(B.SBETON, "SBETon", 18);
+        _assertToken(B.BTDRON, "BTDRon", 18);
+        _assertToken(B.BBAION, "BBAIon", 18);
+        _assertToken(B.BNOON, "BNOon", 18);
+        _assertToken(B.PSQON, "PSQon", 18);
+        _assertToken(B.CPERON, "CPERon", 18);
+        _assertToken(B.FCELON, "FCELon", 18);
+        _assertToken(B.FLNCON, "FLNCon", 18);
+        _assertToken(B.NNEON, "NNEon", 18);
+        _assertToken(B.BOTON, "BOTon", 18);
+        _assertToken(B.PALLON, "PALLon", 18);
+        _assertToken(B.BTGOON, "BTGOon", 18);
+        _assertToken(B.LPTHON, "LPTHon", 18);
+        _assertToken(B.EXODON, "EXODon", 18);
+        _assertToken(B.BWETON, "BWETon", 18);
+        _assertToken(B.BAION, "BAIon", 18);
+        _assertToken(B.DRAMON, "DRAMon", 18);
+        _assertToken(B.SATAON, "SATAon", 18);
+        _assertToken(B.STRCON, "STRCon", 18);
+        _assertToken(B.ANTON, "ANTon", 18);
         _assertToken(B.USDT, "USDT", 18);
         _assertToken(B.USDC, "USDC", 18);
     }
@@ -116,7 +485,7 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
 
     /// @dev Ethereum's router address has code on BNB Chain: Ethereum's own router, byte for byte, immutables
     ///      included, so it names Ethereum's PoolManager address and settles against no market here. The deploy
-    ///      checks read that address having code as "this is Ethereum" until 2026-11-13; they resolve BNB Chain's
+    ///      checks once read that address having code as "this is Ethereum"; they resolve BNB Chain's
     ///      book here, under BNB Chain's chain id and under an overridden one (RX-23).
     function testFork_ethereumsRouterAddressHereIsAReplayThatNamesNothing() public {
         assertEq(M.UNIVERSAL_ROUTER.codehash, ETHEREUM_ROUTER_CODEHASH, "Ethereum's router, replayed on BNB Chain");
@@ -158,14 +527,16 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
     }
 
     /// @dev A whole deployment on BNB Chain from the book alone: a contract owner the operator acknowledges (this
-    ///      test, which answers no Safe threshold, A7-08), a guardian, and zero for every market address.
+    ///      test, which answers no Safe threshold, A7-08), a guardian's Safe of two signatures, which a mainnet asks
+    ///      for (CA-M4), and zero for every market address.
     function _deploy()
         internal
         returns (WeightedIndexFactory factory, IndexZap zap, BasketBuilder builder, MintRequests requests)
     {
         DeployWeighted deployer = new DeployWeighted();
-        (factory, zap, builder, requests) =
-            deployer.deploy(address(this), makeAddr("guardian"), address(0), address(0), address(0), address(this));
+        (factory, zap, builder, requests) = deployer.deploy(
+            address(this), address(new GuardianSafe()), address(0), address(0), address(0), address(this)
+        );
         deployer.checkDeployment(factory, zap, builder, requests);
     }
 
@@ -186,11 +557,29 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
     /// @dev Lists `tokens` on `factory`, whose owner is this test.
     function _list(WeightedIndexFactory factory, address[] memory tokens) internal {
         for (uint256 i = 0; i < tokens.length; ++i) {
-            factory.proposeListing(tokens[i]);
+            factory.listToken(tokens[i]);
         }
-        vm.warp(block.timestamp + factory.LISTING_DELAY());
+    }
+
+    /// @dev Specs of `tokens` at `weights` and `units`. No contract reads a price, so creation takes the units the
+    ///      creator names; these are near the weights at the prices of the pin, which no test here needs exactly.
+    function _specs(address[] memory tokens, uint256[] memory weights, uint256[] memory units)
+        internal
+        pure
+        returns (IWeightedIndexFactory.ComponentSpec[] memory specs)
+    {
+        specs = new IWeightedIndexFactory.ComponentSpec[](tokens.length);
         for (uint256 i = 0; i < tokens.length; ++i) {
-            factory.executeListing(tokens[i]);
+            specs[i] = IWeightedIndexFactory.ComponentSpec({token: tokens[i], weight: weights[i], units: units[i]});
+        }
+    }
+
+    /// @dev One unit of account per raw unit of every component: the owner's quote that refuses next to nothing,
+    ///      for the fills whose units the test names without a market.
+    function _anyQuote(uint256 n) internal pure returns (uint256[] memory prices) {
+        prices = new uint256[](n);
+        for (uint256 i = 0; i < n; ++i) {
+            prices[i] = 1;
         }
     }
 
@@ -211,7 +600,7 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
     function testFork_theBnbListMatchesTheChain() public {
         address[] memory list = new ConfigureWeighted().resolveList("bnb");
         assertEq(list.length, B.COUNT);
-        WeightedIndexFactory factory = new WeightedIndexFactory(address(this), address(0));
+        WeightedIndexFactory factory = new WeightedIndexFactory(address(this), address(0), address(new WeightedMath()));
         _list(factory, list);
         for (uint256 i = 0; i < list.length; ++i) {
             assertTrue(factory.isWhitelisted(list[i]));
@@ -220,11 +609,13 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
     }
 
     /// @dev Every coin of the BNB Chain list passes `CheckToken` as listable, its transfers exact, with its powers
-    ///      recorded for the signers: the Binance-Peg coins' single minting key, and STABLE's upgrade by a Safe.
+    ///      recorded for the signers: the Binance-Peg coins' single minting key, STABLE's upgrade by a Safe, and CAKE's
+    ///      mint by PancakeSwap's MasterChef, a contract.
     function testFork_everyBnbTokenPassesTheCheck() public {
         CheckToken checker = new CheckToken();
         address[] memory list = new ConfigureWeighted().bnbList();
-        for (uint256 i = 0; i < list.length; ++i) {
+        // the list's coins; its Ondo stocks and ETFs are checked below, a hundred a test
+        for (uint256 i = 0; i < B.COINS; ++i) {
             CheckToken.Report memory r = checker.check(list[i], address(0), checker.markets());
             checker.log(r);
             assertEq(uint8(r.transfers), uint8(CheckToken.Transfers.Exact), r.symbol);
@@ -238,10 +629,45 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
         CheckToken.Report memory stable = checker.check(B.STABLE, address(0), checker.markets());
         assertEq(stable.powers & checker.UPGRADE(), checker.UPGRADE());
         assertEq(uint8(stable.owner.kind), uint8(CheckToken.Kind.Safe), "STABLE is upgraded through a Safe");
+        CheckToken.Report memory cake = checker.check(B.CAKE, address(0), checker.markets());
+        assertEq(cake.powers, checker.MINT(), "CAKE's one power is its mint");
+        assertEq(uint8(cake.owner.kind), uint8(CheckToken.Kind.Contract), "which PancakeSwap's MasterChef holds");
+        assertEq(cake.implementation, address(0), "and no key can replace its code");
+    }
+
+    /// @dev Ondo's stocks and ETFs of the BNB Chain list, after its coins: each passes the check as listable, its
+    ///      transfers exact. A hundred a test, since a check reads each token's code and pools at length.
+    function testFork_theOndoTokensPassTheCheck_0to99() public {
+        _checkOndo(B.COINS, B.COINS + 100);
+    }
+
+    function testFork_theOndoTokensPassTheCheck_100to199() public {
+        _checkOndo(B.COINS + 100, B.COINS + 200);
+    }
+
+    function testFork_theOndoTokensPassTheCheck_200to299() public {
+        _checkOndo(B.COINS + 200, B.COINS + 300);
+    }
+
+    function testFork_theOndoTokensPassTheCheck_300toTheEnd() public {
+        _checkOndo(B.COINS + 300, type(uint256).max);
+    }
+
+    function _checkOndo(uint256 from, uint256 to) internal {
+        CheckToken checker = new CheckToken();
+        address[] memory list = new ConfigureWeighted().bnbList();
+        assertEq(list.length, B.COINS + 353);
+        if (to > list.length) to = list.length;
+        for (uint256 i = from; i < to; ++i) {
+            CheckToken.Report memory r = checker.check(list[i], address(0), checker.markets());
+            assertEq(uint8(r.transfers), uint8(CheckToken.Transfers.Exact), r.symbol);
+            assertEq(uint8(r.verdict), uint8(CheckToken.Verdict.Listable), r.symbol);
+            assertEq(uint8(B.tierOf(list[i])), uint8(Listings.Tier.Custodial), r.symbol);
+        }
     }
 
     /// @dev The three coins the list leaves out for their proxy: one externally owned key can replace the code of
-    ///      Binance-Peg DOGE, AVAX and FIL, the reason DOGE left Ethereum's list on 2026-10-14.
+    ///      Binance-Peg DOGE, AVAX and FIL, the reason DOGE is off Ethereum's list.
     function testFork_theLeftOutProxiesAnswerToOneKey() public {
         CheckToken checker = new CheckToken();
         address[3] memory proxies = [
@@ -261,7 +687,7 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
     /// @dev An index of the whole BNB Chain list issues and redeems in kind: every coin moves by exactly what the
     ///      index asks, and a full redeem returns every coin.
     function testFork_anIndexOfTheWholeListIssuesAndRedeemsInKind() public {
-        (WeightedHub index, address[] memory list) = _twelveCoinIndex();
+        (WeightedHub index, address[] memory list) = _coinIndex();
         uint256 shares = 100e18;
         uint256[] memory need = _issueInKind(index, alice, shares);
         assertEq(index.balanceOf(alice), shares);
@@ -278,18 +704,23 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
         }
     }
 
-    /// @dev An index of the whole BNB Chain list on a fresh deployment, a thousandth of a coin of each per share.
-    function _twelveCoinIndex() internal returns (WeightedHub index, address[] memory list) {
+    /// @dev An index of the whole BNB Chain list on a fresh deployment, a thousandth of a coin of each a share.
+    function _coinIndex() internal returns (WeightedHub index, address[] memory list) {
         (WeightedIndexFactory factory,,,) = _deploy();
-        list = B.all();
+        // the list's coins, which come first; its Ondo stocks and ETFs are each checked on their own above
+        address[] memory all = B.all();
+        list = new address[](B.COINS);
+        uint256[] memory weights = new uint256[](B.COINS);
+        uint256[] memory units = new uint256[](B.COINS);
+        for (uint256 i = 0; i < B.COINS; ++i) {
+            list[i] = all[i];
+            // an equal share each, the first taking what the division leaves, so the weights make 10,000
+            weights[i] = 10_000 / B.COINS + (i == 0 ? 10_000 % B.COINS : 0);
+            units[i] = 10 ** IERC20Metadata(list[i]).decimals() / 1000;
+        }
         _list(factory, list);
         factory.setApprovedCreator(address(this), true);
-        IWeightedIndexFactory.ComponentSpec[] memory specs = new IWeightedIndexFactory.ComponentSpec[](list.length);
-        for (uint256 i = 0; i < list.length; ++i) {
-            // 12 coins: 837 for the first and 833 for each other is 10,000.
-            specs[i] = IWeightedIndexFactory.ComponentSpec({token: list[i], weight: i == 0 ? 837 : 833, units: 1e15});
-        }
-        index = WeightedHub(factory.createIndex("BNB Chain Twelve", "BNB12", specs, _params()));
+        index = WeightedHub(factory.createIndex("BNB Chain Coins", "BNBC", _specs(list, weights, units), _params()));
     }
 
     /// @dev Issues `shares` of `index` to `to` from coins dealt to it. Returns what the index took of each.
@@ -314,17 +745,17 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
         }
     }
 
-    /// @dev An index of the whole BNB Chain list rebalances with real transfers: WBNB leaves and each of the other
-    ///      eleven coins comes in, so the index probes that it can send every one of them (RX-12) and the post-check
+    /// @dev An index of the whole BNB Chain list rebalances with real transfers: WBNB leaves and every other coin
+    ///      comes in, so the index probes that it can send every one of them (RX-12) and the post-check
     ///      reads every real balance. The units are the ones the executor named, every balance moved by exactly the
     ///      previewed amount, and the holder then leaves in kind at the new units.
     function testFork_anIndexOfTheWholeListRebalancesWithRealTransfers() public {
-        (WeightedHub index, address[] memory list) = _twelveCoinIndex();
+        (WeightedHub index, address[] memory list) = _coinIndex();
         uint256 shares = 100e18;
         _issueInKind(index, alice, shares);
 
         vm.warp(index.earliestRebalance() + 1);
-        index.startRebalance(0);
+        index.startRebalance(0, _anyQuote(list.length), 1e18 - 1);
         uint256[] memory newUnits = index.recordedUnits();
         newUnits[0] = newUnits[0] * 9 / 10;
         for (uint256 i = 1; i < list.length; ++i) {
@@ -430,17 +861,18 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
         }
     }
 
-    /// @dev An index of WBNB, BTCB and ETH on `factory`, the three coins Uniswap routes deepest on BNB Chain.
+    /// @dev An index of WBNB, BTCB and ETH on `factory`, the three coins Uniswap routes deepest on BNB Chain, created
+    ///      on its weights.
     function _majors(WeightedIndexFactory factory) internal returns (WeightedHub index) {
         address[] memory three = new address[](3);
         (three[0], three[1], three[2]) = (B.WBNB, B.BTCB, B.ETH);
+        uint256[] memory weights = new uint256[](3);
+        (weights[0], weights[1], weights[2]) = (3334, 3333, 3333);
+        uint256[] memory units = new uint256[](3);
+        (units[0], units[1], units[2]) = (U_WBNB, U_BTCB, U_ETH);
         _list(factory, three);
         factory.setApprovedCreator(address(this), true);
-        IWeightedIndexFactory.ComponentSpec[] memory specs = new IWeightedIndexFactory.ComponentSpec[](3);
-        specs[0] = IWeightedIndexFactory.ComponentSpec({token: B.WBNB, weight: 3334, units: U_WBNB});
-        specs[1] = IWeightedIndexFactory.ComponentSpec({token: B.BTCB, weight: 3333, units: U_BTCB});
-        specs[2] = IWeightedIndexFactory.ComponentSpec({token: B.ETH, weight: 3333, units: U_ETH});
-        index = WeightedHub(factory.createIndex("BNB Chain Majors", "BMAJ", specs, _params()));
+        index = WeightedHub(factory.createIndex("BNB Chain Majors", "BMAJ", _specs(three, weights, units), _params()));
     }
 
     function _threeCoinIndex() internal returns (IndexZap zap, WeightedHub index) {
@@ -452,14 +884,18 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
     function _mintLegs(bytes[3] memory paths) internal pure returns (IUniversalRouterSwaps.MintLeg[] memory legs) {
         legs = new IUniversalRouterSwaps.MintLeg[](3);
         for (uint256 i = 0; i < 3; ++i) {
-            legs[i] = IUniversalRouterSwaps.MintLeg({v3Path: paths[i], v4Path: new PathKey[](0), maxAmountIn: 0});
+            legs[i] = IUniversalRouterSwaps.MintLeg({
+                localRoute: "", v3Path: paths[i], v4Path: new PathKey[](0), maxAmountIn: 0
+            });
         }
     }
 
     function _burnLegs(bytes[3] memory paths) internal pure returns (IUniversalRouterSwaps.BurnLeg[] memory legs) {
         legs = new IUniversalRouterSwaps.BurnLeg[](3);
         for (uint256 i = 0; i < 3; ++i) {
-            legs[i] = IUniversalRouterSwaps.BurnLeg({v3Path: paths[i], v4Path: new PathKey[](0), minAmountOut: 0});
+            legs[i] = IUniversalRouterSwaps.BurnLeg({
+                localRoute: "", v3Path: paths[i], v4Path: new PathKey[](0), minAmountOut: 0
+            });
         }
     }
 
@@ -498,9 +934,10 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
         assertEq(index.balanceOf(alice), shares);
         assertGt(spent, 0);
         assertEq(IERC20(B.USDT).balanceOf(alice), budget - spent, "what the swaps did not take came back");
-        assertEq(IERC20(B.WBNB).balanceOf(address(index)), shares * U_WBNB / 1e18, "the index holds BNB in kind");
-        assertEq(IERC20(B.BTCB).balanceOf(address(index)), shares * U_BTCB / 1e18);
-        assertEq(IERC20(B.ETH).balanceOf(address(index)), shares * U_ETH / 1e18);
+        uint256[] memory units = index.recordedUnits();
+        assertEq(IERC20(B.WBNB).balanceOf(address(index)), shares * units[0] / 1e18, "the index holds BNB in kind");
+        assertEq(IERC20(B.BTCB).balanceOf(address(index)), shares * units[1] / 1e18);
+        assertEq(IERC20(B.ETH).balanceOf(address(index)), shares * units[2] / 1e18);
         assertEq(IERC20(B.USDT).balanceOf(address(zap)), 0, "nothing stays in the zap");
 
         bytes[3] memory burnPaths = [
@@ -529,8 +966,243 @@ contract BnbChainAddressesForkTest is Test, IRebalanceExecutor {
         assertLt(out, spent, "and gains nothing");
     }
 
-    /// @dev The zap takes and pays only BNB Chain's USDC and USDT (the owner's call of 2026-11-18, which withdrew its
-    ///      ether entry points): a mint paid in WBNB and a burn into it are refused before anything moves, and no entry
+    /// @dev The deployment's DEX beside Uniswap is PancakeSwap's router, pinned by its code, which takes no ether from a
+    ///      stranger: the denial of service PancakeSwap's older router on Ethereum allowed (an open `receive` and a
+    ///      refund of its whole ether balance after every call) cannot be set up here.
+    function testFork_pancakeSwapsRouterIsThePinnedBuild() public {
+        (IndexZap zap,) = _threeCoinIndex();
+        assertEq(uint8(zap.LOCAL_DEX()), uint8(IUniversalRouterSwaps.LocalDex.PancakeSwap));
+        assertEq(zap.LOCAL_ROUTER(), B.PANCAKE_UNIVERSAL_ROUTER);
+        assertEq(B.PANCAKE_UNIVERSAL_ROUTER.codehash, PANCAKE_ROUTER_CODEHASH, "PancakeSwap's Infinity router");
+        vm.deal(alice, 1 ether);
+        vm.prank(alice);
+        (bool taken,) = B.PANCAKE_UNIVERSAL_ROUTER.call{value: 1}("");
+        assertFalse(taken, "it refuses a stranger's ether");
+    }
+
+    function _local(uint8 family, bytes memory path) internal pure returns (bytes memory) {
+        return abi.encodePacked(family, path);
+    }
+
+    /// @dev The zap mints the three-coin index from USDT through PancakeSwap's real pools and burns it back: WBNB
+    ///      through its V2 pair, BTCB and ETH through its V3 pools, where most of BNB Chain's depth is. Nothing goes
+    ///      through Uniswap, nothing stays in the zap or the router, and the round trip costs the pools' fees alone.
+    function testFork_theZapMintsAndBurnsThroughPancakeSwap() public {
+        (IndexZap zap, WeightedHub index) = _threeCoinIndex();
+        uint256 shares = 10e18;
+        uint256 budget = 10_000e18;
+        deal(B.USDT, alice, budget);
+        uint256 uniswapBefore = IERC20(B.USDT).balanceOf(B.UNIVERSAL_ROUTER);
+
+        IUniversalRouterSwaps.MintLeg[] memory mintLegs = new IUniversalRouterSwaps.MintLeg[](3);
+        mintLegs[0] = IUniversalRouterSwaps.MintLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(1, abi.encodePacked(B.WBNB, uint24(0), B.USDT)),
+            maxAmountIn: 0
+        });
+        mintLegs[1] = IUniversalRouterSwaps.MintLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(0, abi.encodePacked(B.BTCB, uint24(500), B.USDT)),
+            maxAmountIn: 0
+        });
+        mintLegs[2] = IUniversalRouterSwaps.MintLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(0, abi.encodePacked(B.ETH, uint24(100), B.USDT)),
+            maxAmountIn: 0
+        });
+        vm.startPrank(alice);
+        IERC20(B.USDT).approve(address(zap), budget);
+        uint256 spent = zap.mintWithToken(
+            IIndexZap.MintParams({
+                index: address(index),
+                expectedNonce: 0,
+                tokenIn: B.USDT,
+                maxAmountIn: budget,
+                shares: shares,
+                legs: mintLegs,
+                to: alice,
+                deadline: block.timestamp,
+                referrer: address(0)
+            })
+        );
+        vm.stopPrank();
+        assertEq(index.balanceOf(alice), shares);
+        assertEq(IERC20(B.USDT).balanceOf(alice), budget - spent, "what the swaps did not take came back");
+        uint256[] memory units = index.recordedUnits();
+        assertEq(IERC20(B.WBNB).balanceOf(address(index)), shares * units[0] / 1e18, "the index holds BNB in kind");
+        assertEq(IERC20(B.BTCB).balanceOf(address(index)), shares * units[1] / 1e18);
+        assertEq(IERC20(B.ETH).balanceOf(address(index)), shares * units[2] / 1e18);
+        assertEq(IERC20(B.USDT).balanceOf(address(zap)), 0, "nothing stays in the zap");
+        assertEq(IERC20(B.USDT).balanceOf(B.PANCAKE_UNIVERSAL_ROUTER), 0, "nor in PancakeSwap's router");
+
+        IUniversalRouterSwaps.BurnLeg[] memory burnLegs = new IUniversalRouterSwaps.BurnLeg[](3);
+        burnLegs[0] = IUniversalRouterSwaps.BurnLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(1, abi.encodePacked(B.WBNB, uint24(0), B.USDT)),
+            minAmountOut: 0
+        });
+        burnLegs[1] = IUniversalRouterSwaps.BurnLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(0, abi.encodePacked(B.BTCB, uint24(500), B.USDT)),
+            minAmountOut: 0
+        });
+        burnLegs[2] = IUniversalRouterSwaps.BurnLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(0, abi.encodePacked(B.ETH, uint24(100), B.USDT)),
+            minAmountOut: 0
+        });
+        vm.startPrank(alice);
+        index.approve(address(zap), shares);
+        uint256 out = zap.burnToToken(
+            IIndexZap.BurnParams({
+                index: address(index),
+                expectedNonce: 0,
+                shares: shares,
+                tokenOut: B.USDT,
+                minAmountOut: spent * 99 / 100,
+                legs: burnLegs,
+                to: alice,
+                deadline: block.timestamp
+            })
+        );
+        vm.stopPrank();
+        assertEq(index.totalSupply(), 0);
+        assertEq(IERC20(B.USDT).balanceOf(alice), budget - spent + out);
+        assertGe(out, spent * 99 / 100, "a round trip through PancakeSwap loses under 1%");
+        assertLt(out, spent, "and gains nothing");
+        assertEq(IERC20(B.WBNB).balanceOf(address(zap)), 0, "every coin was sold");
+        assertEq(IERC20(B.USDT).balanceOf(B.UNIVERSAL_ROUTER), uniswapBefore, "Uniswap's router was never paid");
+    }
+
+    /// @dev HK-22 on PancakeSwap's real router (audits/internal/attack-replay-ii.md): a route names tokens and a
+    ///      fee tier, and the router derives the pool from its own deployer, so no caller can name a pool of its own.
+    ///      A tier PancakeSwap never enabled, 0.3%, has no pool at the derived address, and the swap reverts before
+    ///      anything moves.
+    function testFork_HK22_pancakeRefusesAFeeTierWithNoPool() public {
+        (IndexZap zap, WeightedHub index) = _threeCoinIndex();
+        uint256 budget = 10_000e18;
+        deal(B.USDT, alice, budget);
+        IUniversalRouterSwaps.MintLeg[] memory legs = new IUniversalRouterSwaps.MintLeg[](3);
+        legs[0] = IUniversalRouterSwaps.MintLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(1, abi.encodePacked(B.WBNB, uint24(0), B.USDT)),
+            maxAmountIn: 0
+        });
+        legs[1] = IUniversalRouterSwaps.MintLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(0, abi.encodePacked(B.BTCB, uint24(3000), B.USDT)),
+            maxAmountIn: 0
+        });
+        legs[2] = IUniversalRouterSwaps.MintLeg({
+            v3Path: "",
+            v4Path: new PathKey[](0),
+            localRoute: _local(0, abi.encodePacked(B.ETH, uint24(100), B.USDT)),
+            maxAmountIn: 0
+        });
+        IIndexZap.MintParams memory p = IIndexZap.MintParams({
+            index: address(index),
+            expectedNonce: 0,
+            tokenIn: B.USDT,
+            maxAmountIn: budget,
+            shares: 10e18,
+            legs: legs,
+            to: alice,
+            deadline: block.timestamp,
+            referrer: address(0)
+        });
+        vm.startPrank(alice);
+        IERC20(B.USDT).approve(address(zap), budget);
+        vm.expectRevert();
+        zap.mintWithToken(p);
+        vm.stopPrank();
+        assertEq(IERC20(B.USDT).balanceOf(alice), budget, "nothing moved");
+        assertEq(index.totalSupply(), 0);
+    }
+
+    /// @dev CAKE, listed for its market on PancakeSwap: an index of WBNB and CAKE is minted from USDT and
+    ///      burnt back through PancakeSwap's pools alone, CAKE through its V3 pool against USDT at 0.25%, which held about
+    ///      2.7M CAKE and $480k of USDT when it was read, its deepest on BNB Chain. The round trip loses under 1%.
+    function testFork_cakeTradesThroughPancakeSwap() public {
+        (WeightedIndexFactory factory, IndexZap zap,,) = _deploy();
+        address[] memory two = new address[](2);
+        (two[0], two[1]) = (B.WBNB, B.CAKE);
+        uint256[] memory weights = new uint256[](2);
+        (weights[0], weights[1]) = (5000, 5000);
+        uint256[] memory units = new uint256[](2);
+        (units[0], units[1]) = (U_WBNB, U_CAKE);
+        _list(factory, two);
+        factory.setApprovedCreator(address(this), true);
+        WeightedHub index =
+            WeightedHub(factory.createIndex("BNB and CAKE", "BCAKE", _specs(two, weights, units), _params()));
+        bytes[2] memory routes = [
+            _local(1, abi.encodePacked(B.WBNB, uint24(0), B.USDT)),
+            _local(0, abi.encodePacked(B.CAKE, uint24(2500), B.USDT))
+        ];
+        IUniversalRouterSwaps.MintLeg[] memory mintLegs = new IUniversalRouterSwaps.MintLeg[](2);
+        IUniversalRouterSwaps.BurnLeg[] memory burnLegs = new IUniversalRouterSwaps.BurnLeg[](2);
+        for (uint256 i = 0; i < 2; ++i) {
+            mintLegs[i] = IUniversalRouterSwaps.MintLeg({
+                v3Path: "", v4Path: new PathKey[](0), localRoute: routes[i], maxAmountIn: 0
+            });
+            burnLegs[i] = IUniversalRouterSwaps.BurnLeg({
+                v3Path: "", v4Path: new PathKey[](0), localRoute: routes[i], minAmountOut: 0
+            });
+        }
+        uint256 shares = 10e18;
+        uint256 budget = 10_000e18;
+        deal(B.USDT, alice, budget);
+
+        vm.startPrank(alice);
+        IERC20(B.USDT).approve(address(zap), budget);
+        uint256 spent = zap.mintWithToken(
+            IIndexZap.MintParams({
+                index: address(index),
+                expectedNonce: 0,
+                tokenIn: B.USDT,
+                maxAmountIn: budget,
+                shares: shares,
+                legs: mintLegs,
+                to: alice,
+                deadline: block.timestamp,
+                referrer: address(0)
+            })
+        );
+        vm.stopPrank();
+        assertEq(index.balanceOf(alice), shares);
+        assertEq(IERC20(B.CAKE).balanceOf(address(index)), shares * index.recordedUnits()[1] / 1e18, "CAKE in kind");
+        assertEq(IERC20(B.CAKE).balanceOf(address(zap)), 0, "nothing stays in the zap");
+
+        vm.startPrank(alice);
+        index.approve(address(zap), shares);
+        uint256 out = zap.burnToToken(
+            IIndexZap.BurnParams({
+                index: address(index),
+                expectedNonce: 0,
+                shares: shares,
+                tokenOut: B.USDT,
+                minAmountOut: spent * 99 / 100,
+                legs: burnLegs,
+                to: alice,
+                deadline: block.timestamp
+            })
+        );
+        vm.stopPrank();
+        assertEq(index.totalSupply(), 0);
+        assertEq(IERC20(B.USDT).balanceOf(alice), budget - spent + out);
+        assertLt(out, spent, "a round trip gains nothing");
+        assertEq(IERC20(B.CAKE).balanceOf(address(zap)), 0, "every coin was sold");
+        assertEq(IERC20(B.CAKE).balanceOf(B.PANCAKE_UNIVERSAL_ROUTER), 0, "and none left in PancakeSwap's router");
+    }
+
+    /// @dev The zap takes and pays only BNB Chain's USDC and USDT: a mint paid in WBNB and a burn into it are refused before anything moves, and no entry
     ///      point takes BNB.
     function testFork_theZapRefusesBnb() public {
         (IndexZap zap, WeightedHub index) = _threeCoinIndex();

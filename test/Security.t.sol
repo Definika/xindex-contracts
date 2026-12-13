@@ -7,6 +7,7 @@ import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.so
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {WeightedHub} from "../src/WeightedHub.sol";
 import {IndexZap} from "../src/IndexZap.sol";
@@ -25,6 +26,7 @@ import {MockPausableToken} from "./mocks/MockPausableToken.sol";
 import {MockWeightedExecutor} from "./mocks/MockWeightedExecutor.sol";
 import {MockUniversalRouter} from "./mocks/MockUniversalRouter.sol";
 import {PathKey} from "../src/libraries/UniswapV4Types.sol";
+import {LocalVenues} from "./LocalVenues.sol";
 
 /// @notice Watches an index from inside a token callback, the way a third-party protocol could.
 contract NavProbe is ITokenReceiverHook {
@@ -106,7 +108,7 @@ interface IXindexCore is IWeightedIndexFactory, IWeightedHub {
 
 /// @notice One regression test per finding of the Xindex v1 security review and of the v2 rebalancing design review,
 ///         each asserting the fixed behaviour, plus the attacks that already failed before the fixes. Every index is a
-///         `WeightedHub` (v5); `audit/2026-10-06-v4-retirement.md` says which ids went with v4's market-cap hub.
+///         `WeightedHub` (v5); `audits/retired/v4.md` says which ids went with v4's market-cap hub.
 contract SecurityRegressionTest is XindexTest {
     MockUniversalRouter router;
     address poolManager;
@@ -137,7 +139,7 @@ contract SecurityRegressionTest is XindexTest {
         weth = market.weth();
         link = new MockERC20("Chainlink", "LINK", 18);
         usdc = market.usdc();
-        zap = new IndexZap(IIndexFactory(address(factory)), router, address(usdc), address(_usdt()));
+        zap = new IndexZap(IIndexFactory(address(factory)), router, LocalVenues.none(), address(usdc), address(_usdt()));
 
         router.setPrice(address(wbtc), 60_000e18, 8);
         router.setPrice(address(weth), 3_000e18, 18);
@@ -181,14 +183,19 @@ contract SecurityRegressionTest is XindexTest {
     function _mintLegs(address stable) internal view returns (IUniversalRouterSwaps.MintLeg[] memory legs) {
         legs = new IUniversalRouterSwaps.MintLeg[](3);
         legs[0] = IUniversalRouterSwaps.MintLeg({
+            localRoute: "",
             v3Path: abi.encodePacked(address(wbtc), FEE, address(weth), FEE, stable),
             v4Path: new PathKey[](0),
             maxAmountIn: 0
         });
         legs[1] = IUniversalRouterSwaps.MintLeg({
-            v3Path: abi.encodePacked(address(weth), FEE, stable), v4Path: new PathKey[](0), maxAmountIn: 0
+            localRoute: "",
+            v3Path: abi.encodePacked(address(weth), FEE, stable),
+            v4Path: new PathKey[](0),
+            maxAmountIn: 0
         });
         legs[2] = IUniversalRouterSwaps.MintLeg({
+            localRoute: "",
             v3Path: abi.encodePacked(address(link), FEE, address(weth), FEE, stable),
             v4Path: new PathKey[](0),
             maxAmountIn: 0
@@ -198,14 +205,19 @@ contract SecurityRegressionTest is XindexTest {
     function _burnLegs(address tokenOut) internal view returns (IUniversalRouterSwaps.BurnLeg[] memory legs) {
         legs = new IUniversalRouterSwaps.BurnLeg[](3);
         legs[0] = IUniversalRouterSwaps.BurnLeg({
+            localRoute: "",
             v3Path: abi.encodePacked(address(wbtc), FEE, address(weth), FEE, tokenOut),
             v4Path: new PathKey[](0),
             minAmountOut: 0
         });
         legs[1] = IUniversalRouterSwaps.BurnLeg({
-            v3Path: abi.encodePacked(address(weth), FEE, tokenOut), v4Path: new PathKey[](0), minAmountOut: 0
+            localRoute: "",
+            v3Path: abi.encodePacked(address(weth), FEE, tokenOut),
+            v4Path: new PathKey[](0),
+            minAmountOut: 0
         });
         legs[2] = IUniversalRouterSwaps.BurnLeg({
+            localRoute: "",
             v3Path: abi.encodePacked(address(link), FEE, address(weth), FEE, tokenOut),
             v4Path: new PathKey[](0),
             minAmountOut: 0
@@ -382,59 +394,47 @@ contract SecurityRegressionTest is XindexTest {
         address typo = makeAddr("typo");
         vm.prank(owner);
         vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.NotAContract.selector, typo));
-        factory.proposeListing(typo);
+        factory.listToken(typo);
     }
 
-    function test_L07_hostileListingWaitsAndGuardianCanCancel() public {
+    /// @dev L07, re-targeted: a listing takes effect at once, so the guardian answers a hostile one by delisting it.
+    ///      From then no index can be created with it, and the delisting needs no owner.
+    function test_L07_theGuardianDelistsAHostileListing() public {
         MockERC20 hostile = new MockERC20("Blue Chip Plus", "BLUE+", 18);
         vm.prank(owner);
-        factory.proposeListing(address(hostile));
-        uint256 eta = factory.listingEta(address(hostile));
-        assertEq(eta, block.timestamp + 2 days);
-
-        vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.ListingNotReady.selector, address(hostile), eta));
-        factory.executeListing(address(hostile));
+        factory.listToken(address(hostile));
+        assertTrue(factory.isWhitelisted(address(hostile)));
 
         vm.prank(guardian);
-        factory.cancelListing(address(hostile));
-        vm.warp(eta);
-        vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.NoPendingListing.selector, address(hostile)));
-        factory.executeListing(address(hostile));
+        factory.delist(address(hostile));
         assertFalse(factory.isWhitelisted(address(hostile)));
+
+        IWeightedIndexFactory.ComponentSpec[] memory specs = new IWeightedIndexFactory.ComponentSpec[](2);
+        specs[0] = IWeightedIndexFactory.ComponentSpec({token: address(hostile), weight: 5000, units: 1e18});
+        specs[1] = IWeightedIndexFactory.ComponentSpec({token: address(link), weight: 5000, units: 1e18});
+        vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.TokenNotWhitelisted.selector, address(hostile)));
+        factory.createIndex("Hostile", "HOST", specs, _params());
     }
 
+    /// @dev FR02, re-targeted: a compromised owner that proposes the guardian's removal and lists a token in the same
+    ///      breath leaves the guardian its powers for GUARDIAN_DELAY, and the guardian delists the token.
     function test_FR02_guardianCannotBeSilencedWithoutAWeekOfNotice() public {
         MockERC20 hostile = new MockERC20("Blue Chip Plus", "BLUE+", 18);
-        vm.startPrank(owner); // a compromised owner tries to remove the guardian and list at the same time
+        vm.startPrank(owner);
         factory.proposeGuardian(address(0));
-        factory.proposeListing(address(hostile));
+        factory.listToken(address(hostile));
         vm.stopPrank();
         assertEq(factory.guardian(), guardian, "the guardian keeps its powers while its removal is pending");
 
         vm.prank(guardian);
-        factory.cancelListing(address(hostile));
+        factory.delist(address(hostile));
 
         uint256 guardianEta = factory.pendingGuardianEta();
         assertEq(guardianEta, block.timestamp + 7 days);
-        vm.warp(block.timestamp + factory.LISTING_DELAY());
+        vm.warp(guardianEta - 1);
         vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.GuardianChangeNotReady.selector, guardianEta));
         factory.executeGuardianChange();
         assertFalse(factory.isWhitelisted(address(hostile)));
-    }
-
-    function test_FR03_staleListingProposalsExpire() public {
-        MockERC20 token = new MockERC20("Stale", "STALE", 18);
-        vm.prank(owner);
-        factory.proposeListing(address(token));
-        uint256 deadline = factory.listingEta(address(token)) + factory.PROPOSAL_WINDOW();
-
-        vm.warp(deadline + 1);
-        vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.ListingExpired.selector, address(token), deadline));
-        factory.executeListing(address(token));
-
-        vm.prank(owner); // proposing again restarts the public delay
-        factory.proposeListing(address(token));
-        assertEq(factory.listingEta(address(token)), block.timestamp + factory.LISTING_DELAY());
     }
 
     // ---------------------------------------------------------------------
@@ -476,7 +476,7 @@ contract SecurityRegressionTest is XindexTest {
         router.setPrice(address(fot), 1e18, 18);
         fot.mint(address(router.inventory()), 1_000_000e18);
         fot.mint(alice, 200e18);
-        zap = new IndexZap(IIndexFactory(address(factory)), router, address(usdc), address(fot));
+        zap = new IndexZap(IIndexFactory(address(factory)), router, LocalVenues.none(), address(usdc), address(fot));
 
         vm.startPrank(alice);
         fot.approve(address(zap), 200e18);
@@ -513,9 +513,12 @@ contract SecurityRegressionTest is XindexTest {
 
         IUniversalRouterSwaps.MintLeg[] memory legs = new IUniversalRouterSwaps.MintLeg[](2);
         legs[0] = IUniversalRouterSwaps.MintLeg({
-            v3Path: abi.encodePacked(address(weth), FEE, address(usdc)), v4Path: new PathKey[](0), maxAmountIn: 0
+            localRoute: "",
+            v3Path: abi.encodePacked(address(weth), FEE, address(usdc)),
+            v4Path: new PathKey[](0),
+            maxAmountIn: 0
         });
-        legs[1] = IUniversalRouterSwaps.MintLeg({v3Path: "", v4Path: new PathKey[](0), maxAmountIn: 0});
+        legs[1] = IUniversalRouterSwaps.MintLeg({localRoute: "", v3Path: "", v4Path: new PathKey[](0), maxAmountIn: 0});
 
         usdc.mint(alice, 10e6);
         vm.startPrank(alice);
@@ -590,9 +593,12 @@ contract SecurityRegressionTest is XindexTest {
         idx.approve(address(halfZap), 1e18);
         IUniversalRouterSwaps.BurnLeg[] memory legs = new IUniversalRouterSwaps.BurnLeg[](2);
         legs[0] = IUniversalRouterSwaps.BurnLeg({
-            v3Path: abi.encodePacked(address(weth), FEE, address(usdc)), v4Path: new PathKey[](0), minAmountOut: 0
+            localRoute: "",
+            v3Path: abi.encodePacked(address(weth), FEE, address(usdc)),
+            v4Path: new PathKey[](0),
+            minAmountOut: 0
         });
-        legs[1] = IUniversalRouterSwaps.BurnLeg({v3Path: "", v4Path: new PathKey[](0), minAmountOut: 0});
+        legs[1] = IUniversalRouterSwaps.BurnLeg({localRoute: "", v3Path: "", v4Path: new PathKey[](0), minAmountOut: 0});
         uint256 out = halfZap.burnToToken(_burnParams(address(idx), 1e18, address(usdc), 1_000e6, legs, alice));
         vm.stopPrank();
 
@@ -660,7 +666,7 @@ contract SecurityRegressionTest is XindexTest {
     }
 
     // ---------------------------------------------------------------------
-    // v2 rebalancing (design review of 2026-09-16), re-targeted to the weighted auction. The ids whose v5 test lives
+    // v2 rebalancing (the v2 design review), re-targeted to the weighted auction. The ids whose v5 test lives
     // in the weighted hub's own suites, and those retired with the λ band, are listed in the v4 retirement record.
     // ---------------------------------------------------------------------
 
@@ -692,16 +698,15 @@ contract SecurityRegressionTest is XindexTest {
         vm.stopPrank();
     }
 
-    /// @dev Starts a rebalance as `caller` at the first moment it may, and warps `into` seconds into its auction.
+    /// @dev Starts a rebalance as `caller`, the owner or guardian, at the first moment it may, and warps `into`
+    ///      seconds into its auction.
     function _openAuction(WeightedHub idx, uint256 keepMask, address caller, uint256 into)
         internal
         returns (uint256 eta)
     {
-        uint256 earliest = idx.lastRebalance() + idx.MIN_REBALANCE_INTERVAL();
-        if (idx.restartAllowedAt() > earliest) earliest = idx.restartAllowedAt();
+        uint256 earliest = idx.earliestRebalance();
         if (block.timestamp < earliest) vm.warp(earliest);
-        vm.prank(caller);
-        idx.startRebalance(keepMask);
+        _startRebalanceAs(caller, idx, keepMask);
         (eta,) = idx.pendingRebalance();
         vm.warp(eta + into);
     }
@@ -743,7 +748,7 @@ contract SecurityRegressionTest is XindexTest {
 
     function test_R12_flashIssuingAroundAFillExtractsNothing() public {
         (WeightedHub idx,) = _basket();
-        _openAuction(idx, 0, attacker, idx.AUCTION_DURATION() * 3 / 4);
+        _openAuction(idx, 0, owner, idx.AUCTION_DURATION() * 3 / 4);
         uint256[] memory units = _cheapFirst(idx, 0);
 
         uint256 snapshot = vm.snapshotState();
@@ -759,7 +764,7 @@ contract SecurityRegressionTest is XindexTest {
         (WeightedHub idx, address[] memory t) = _basket();
         vm.prank(alice);
         idx.redeemSkipping(2e18, alice, (1 << 0) | (1 << 2)); // a growing and a shrinking component
-        _openAuction(idx, 0, attacker, idx.AUCTION_DURATION() / 2);
+        _openAuction(idx, 0, owner, idx.AUCTION_DURATION() / 2);
         new MockWeightedExecutor().execute(idx, _cheapFirst(idx, 0), "");
         (, uint256[] memory units) = idx.components();
         assertGt(units[0], UNITS, "the first component grew");
@@ -773,7 +778,7 @@ contract SecurityRegressionTest is XindexTest {
 
     function test_R20_zapRefusesAQuoteFromBeforeARebalance() public {
         (WeightedHub idx,) = _basket();
-        _openAuction(idx, 0, attacker, idx.AUCTION_DURATION() / 2);
+        _openAuction(idx, 0, owner, idx.AUCTION_DURATION() / 2);
         new MockWeightedExecutor().execute(idx, _cheapFirst(idx, 0), "");
 
         IIndexZap.BurnParams memory p =
@@ -786,26 +791,31 @@ contract SecurityRegressionTest is XindexTest {
     }
 
     // ---------------------------------------------------------------------
-    // Whole-repo audit of 2026-09-16 (XA ids, audit/2026-09-16-whole-repo-audit.md)
+    // Whole-repo audit (XA ids, audits/internal/whole-repo-audit-xa.md)
     // ---------------------------------------------------------------------
 
-    /// @dev XA-03, re-targeted: relisting always takes a fresh proposal and delay. A whitelisted token cannot take a
-    ///      listing proposal at all, so no proposal made while it was listed can relist it after a delist.
+    /// @dev XA-03, re-targeted: relisting always takes a fresh call of the owner's. A listed token cannot be listed
+    ///      again, nobody else can relist a delisted one, and the owner's relisting reads its decimals anew.
     function test_XA03_relistingAlwaysTakesAFreshProposal() public {
         vm.prank(owner);
         vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.AlreadyListed.selector, address(link)));
-        factory.proposeListing(address(link));
+        factory.listToken(address(link));
 
         vm.prank(guardian);
         factory.delist(address(link));
         vm.prank(attacker);
-        vm.expectRevert(abi.encodeWithSelector(IWeightedIndexFactory.NoPendingListing.selector, address(link)));
-        factory.executeListing(address(link));
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, attacker));
+        factory.listToken(address(link));
+        vm.prank(guardian);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, guardian));
+        factory.listToken(address(link));
         assertFalse(factory.isWhitelisted(address(link)));
 
+        link.setDecimals(9);
         vm.prank(owner);
-        factory.proposeListing(address(link));
-        assertEq(factory.listingEta(address(link)), block.timestamp + factory.LISTING_DELAY(), "a fresh delay");
+        factory.listToken(address(link));
+        assertTrue(factory.isWhitelisted(address(link)));
+        assertEq(factory.decimalsOf(address(link)), 9, "the relisting read the decimals anew");
     }
 
     /// @dev A zap on its own router, which takes half the input of every hop and prices every hop one raw unit for
@@ -818,7 +828,8 @@ contract SecurityRegressionTest is XindexTest {
         half.setPrice(address(usdc), 1e18, 18);
         weth.mint(address(half.inventory()), 100e18);
         usdc.mint(address(half.inventory()), 100e18);
-        halfZap = new IndexZap(IIndexFactory(address(factory)), half, address(usdc), address(_usdt()));
+        halfZap =
+            new IndexZap(IIndexFactory(address(factory)), half, LocalVenues.none(), address(usdc), address(_usdt()));
 
         idx = _createIndex("Link One", "LNK1", _pair(address(link), address(usdc)), _pair(1e18, U_DUST));
 
@@ -835,8 +846,9 @@ contract SecurityRegressionTest is XindexTest {
     /// @dev Burn legs for `_halfFilled`'s index: LINK along `v3Path`, USDC passed through.
     function _halfLegs(bytes memory v3Path) internal pure returns (IUniversalRouterSwaps.BurnLeg[] memory legs) {
         legs = new IUniversalRouterSwaps.BurnLeg[](2);
-        legs[0] = IUniversalRouterSwaps.BurnLeg({v3Path: v3Path, v4Path: new PathKey[](0), minAmountOut: 0});
-        legs[1] = IUniversalRouterSwaps.BurnLeg({v3Path: "", v4Path: new PathKey[](0), minAmountOut: 0});
+        legs[0] =
+            IUniversalRouterSwaps.BurnLeg({localRoute: "", v3Path: v3Path, v4Path: new PathKey[](0), minAmountOut: 0});
+        legs[1] = IUniversalRouterSwaps.BurnLeg({localRoute: "", v3Path: "", v4Path: new PathKey[](0), minAmountOut: 0});
     }
 
     function test_XA08_aLaterHopsUnsoldInputReachesTheRecipient() public {
@@ -884,22 +896,19 @@ contract SecurityRegressionTest is XindexTest {
 
     function test_XA59_everyProposalCarriesItsOwnId() public {
         (WeightedHub idx,) = _basket();
-        uint256 eta = _openAuction(idx, 0, attacker, 0);
+        uint256 eta = _openAuction(idx, 0, owner, 0);
         assertEq(idx.proposalCount(), 1);
 
         vm.prank(guardian);
         idx.cancelRebalance();
-        vm.warp(idx.restartAllowedAt());
         eta = block.timestamp + idx.REBALANCE_DELAY();
         vm.expectEmit(true, true, true, true, address(idx));
-        emit IWeightedHub.RebalanceStarted(2, 1, attacker, 0, eta);
-        vm.prank(attacker);
-        idx.startRebalance(0);
+        emit IWeightedHub.RebalanceStarted(2, 1, owner, 0, eta);
+        _startRebalanceAs(owner, idx, 0);
 
         // The third proposal follows the second's expiry, with no event of its own to mark it.
-        vm.warp(eta + idx.AUCTION_DURATION() + idx.REBALANCE_DELAY());
-        vm.prank(attacker);
-        idx.startRebalance(0);
+        vm.warp(eta + idx.AUCTION_DURATION() + 1);
+        _startRebalanceAs(guardian, idx, 0);
         assertEq(idx.proposalCount(), 3, "three attempts, all at rebalance nonce 1");
         assertEq(idx.rebalanceNonce(), 0);
 
