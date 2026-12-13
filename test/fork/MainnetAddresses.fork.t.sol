@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: BUSL-1.1
+pragma solidity ^0.8.24;
+
+import {Test} from "forge-std/Test.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {WeightedIndexFactory} from "../../src/WeightedIndexFactory.sol";
+import {ConfigureWeighted} from "../../script/ConfigureWeighted.s.sol";
+import {DeployWeighted} from "../../script/DeployWeighted.s.sol";
+import {DeployChecks} from "../../script/DeployChecks.sol";
+import {MainnetAddresses as M} from "../../script/MainnetAddresses.sol";
+import {ForkAddresses as A} from "./ForkAddresses.sol";
+
+interface IRouterImmutables {
+    function poolManager() external view returns (address);
+}
+
+/// @dev What the fork test asks Wormhole's token bridge: the copy it deployed for a source token, and whether a token
+///      is one of its copies.
+interface ITokenBridgeProbe {
+    function wrappedAsset(uint16 tokenChainId, bytes32 tokenAddress) external view returns (address);
+
+    function isWrappedAsset(address token) external view returns (bool);
+}
+
+/// @notice Checks the scripts' `MainnetAddresses` against mainnet, as CLAUDE.md requires before addresses are
+///         committed: tokens by symbol and decimals, the router by the PoolManager it names and both by their runtime
+///         code hashes, and every entry of the lists listed on a fresh factory with its token's own decimals. Skips
+///         when MAINNET_RPC_URL is unset.
+contract MainnetAddressesForkTest is Test {
+    /// @dev Runtime code hash of Universal Router 2.0.0 at `MainnetAddresses.UNIVERSAL_ROUTER`, read on 2026-09-23. The
+    ///      router has no proxy, and its immutables are part of its code, so the hash is the build and its wiring.
+    bytes32 constant UNIVERSAL_ROUTER_CODEHASH = 0x6a5f46971b50c6e1b7eef97902311444e479d734e4f80ad88367783cf373fe7f;
+    /// @dev Runtime code hash of the V4 PoolManager at `MainnetAddresses.POOL_MANAGER`, read on 2026-09-23.
+    bytes32 constant POOL_MANAGER_CODEHASH = 0x785f1014552b7ce7d5fb7d0c970ca60edee94fd00425d7ca21609acac7ce1293;
+    /// @dev Runtime code hash of Uniswap V3's factory at `MainnetAddresses.UNISWAP_V3_FACTORY`, read on 2026-10-05.
+    bytes32 constant UNISWAP_V3_FACTORY_CODEHASH = 0x4d7b8525cd5d14343fa67a732fba5b24cddba11620ca88392f4ec6c52f91fd69;
+    /// @dev Runtime code hash of Wormhole's token bridge proxy at `MainnetAddresses.WORMHOLE_TOKEN_BRIDGE`, read on
+    ///      2026-10-10. The guardians' governance upgrades the implementation behind it, so only the proxy is pinned.
+    bytes32 constant WORMHOLE_BRIDGE_PROXY_CODEHASH =
+        0x26aeb96c4320b04eeda9660276adf5920d056be2e1bee7f038255950e60d0a27;
+
+    function setUp() public {
+        string memory url = vm.envOr("MAINNET_RPC_URL", string(""));
+        if (bytes(url).length == 0) {
+            vm.skip(true);
+            return;
+        }
+        // FORK_BLOCK overrides the pin, for a non-archive RPC that only serves recent state. Forge loads .env
+        // automatically, so a MAINNET_RPC_URL set there makes a plain `forge test` run these suites too.
+        uint256 forkBlock = vm.envOr("FORK_BLOCK", A.FORK_BLOCK);
+        try vm.createSelectFork(url, forkBlock) returns (uint256) {}
+        catch {
+            revert(
+                string.concat(
+                    "MAINNET_RPC_URL cannot serve block ",
+                    vm.toString(forkBlock),
+                    ": use an archive node, set FORK_BLOCK near the chain head, or run forge test --no-match-path 'test/fork/*'"
+                )
+            );
+        }
+    }
+
+    function _assertToken(address token, string memory symbol, uint8 decimals) internal view {
+        assertEq(IERC20Metadata(token).symbol(), symbol);
+        assertEq(IERC20Metadata(token).decimals(), decimals);
+    }
+
+    function testFork_XA13_tokensAreWhatTheirNamesSay() public view {
+        _assertToken(M.WETH, "WETH", 18);
+        _assertToken(M.USDC, "USDC", 6);
+        _assertToken(M.USDT, "USDT", 6);
+        _assertToken(M.WBTC, "WBTC", 8);
+        _assertToken(M.LINK, "LINK", 18);
+        _assertToken(M.UNI, "UNI", 18);
+    }
+
+    /// @dev The wide list's tokens, by the symbol and decimals each answers on chain, written out here rather than read
+    ///      from the list. RNDR is Render and Cake is PancakeSwap's.
+    function testFork_wideTokensAreWhatTheirNamesSay() public view {
+        _assertToken(M.QNT, "QNT", 18);
+        _assertToken(M.AAVE, "AAVE", 18);
+        _assertToken(M.ENA, "ENA", 18);
+        _assertToken(M.ONDO, "ONDO", 18);
+        _assertToken(M.SKY, "SKY", 18);
+        _assertToken(M.WLD, "WLD", 18);
+        _assertToken(M.MNT, "MNT", 18);
+        _assertToken(M.MORPHO, "MORPHO", 18);
+        _assertToken(M.POL, "POL", 18);
+        _assertToken(M.LIT, "LIT", 18);
+        _assertToken(M.ETHFI, "ETHFI", 18);
+        _assertToken(M.FET, "FET", 18);
+        _assertToken(M.CRV, "CRV", 18);
+        _assertToken(M.NEXO, "NEXO", 18);
+        _assertToken(M.VIRTUAL, "VIRTUAL", 18);
+        _assertToken(M.STRK, "STRK", 18);
+        _assertToken(M.PENDLE, "PENDLE", 18);
+        _assertToken(M.CRO, "CRO", 8);
+        _assertToken(M.ICP, "ICP", 8);
+        _assertToken(M.ARB, "ARB", 18);
+        _assertToken(M.RENDER, "RNDR", 18);
+        _assertToken(M.CAKE, "Cake", 18);
+        _assertToken(M.ZRO, "ZRO", 18);
+        _assertToken(M.INJ, "INJ", 18);
+        _assertToken(M.SHIB, "SHIB", 18);
+        _assertToken(M.PEPE, "PEPE", 18);
+        _assertToken(M.SOL, "SOL", 9);
+        _assertToken(M.XAUT, "XAUt", 6);
+        _assertToken(M.NVDAON, "NVDAon", 18);
+        _assertToken(M.AAPLON, "AAPLon", 18);
+        _assertToken(M.GOOGLON, "GOOGLon", 18);
+        _assertToken(M.MSFTON, "MSFTon", 18);
+        _assertToken(M.AMZNON, "AMZNon", 18);
+        _assertToken(M.TSMON, "TSMon", 18);
+        _assertToken(M.SPCXON, "SPCXon", 18);
+        _assertToken(M.METAON, "METAon", 18);
+        _assertToken(M.AVGOON, "AVGOon", 18);
+        _assertToken(M.TSLAON, "TSLAon", 18);
+        _assertToken(M.SKHYON, "SKHYon", 18);
+        _assertToken(M.MUON, "MUon", 18);
+        _assertToken(M.LLYON, "LLYon", 18);
+        _assertToken(M.AMDON, "AMDon", 18);
+        _assertToken(M.JPMON, "JPMon", 18);
+        _assertToken(M.WMTON, "WMTon", 18);
+        _assertToken(M.VON, "Von", 18);
+        _assertToken(M.FF, "FF", 18);
+        _assertToken(M.GNO, "GNO", 18);
+        _assertToken(M.OHM, "OHM", 9);
+        _assertToken(M.GRT, "GRT", 18);
+        _assertToken(M.SYRUP, "SYRUP", 18);
+        _assertToken(M.ENS, "ENS", 18);
+        _assertToken(M.JASMY, "JASMY", 18);
+        _assertToken(M.COMP, "COMP", 18);
+        _assertToken(M.EIGEN, "EIGEN", 18);
+        _assertToken(M.AXS, "AXS", 18);
+        _assertToken(M.BAT, "BAT", 18);
+        _assertToken(M.CVX, "CVX", 18);
+        _assertToken(M.MANA, "MANA", 18);
+        _assertToken(M.IMX, "IMX", 18);
+        _assertToken(M.FLUID, "FLUID", 18);
+        _assertToken(M.CHZ, "CHZ", 18);
+        _assertToken(M.ZK, "ZK", 18);
+        _assertToken(M.APE, "APE", 18);
+        _assertToken(M.SENT, "SENT", 18);
+        _assertToken(M.SNX, "SNX", 18);
+        _assertToken(M.ONEINCH, "1INCH", 18);
+        _assertToken(M.GLM, "GLM", 18);
+        _assertToken(M.ATH, "ATH", 18);
+        _assertToken(M.H, "H", 18);
+        _assertToken(M.PLUME, "PLUME", 18);
+        _assertToken(M.GALA, "GALA", 8);
+        _assertToken(M.W, "W", 18);
+        _assertToken(M.RSR, "RSR", 18);
+        _assertToken(M.XRP, "XRP", 18);
+        _assertToken(M.ADA, "ADA", 18);
+        _assertToken(M.LTC, "LTC", 18);
+        _assertToken(M.AVAX, "WAVAX", 18);
+        _assertToken(M.DOT, "DOT", 18);
+        _assertToken(M.JUP, "JUP", 6);
+        _assertToken(M.ALGO, "ALGO", 6);
+        _assertToken(M.ATOM, "ATOM", 18);
+        _assertToken(M.AERO, "AERO", 18);
+        _assertToken(M.APT, "APT", 8);
+        _assertToken(M.PYTH_TOKEN, "PYTH", 6);
+        _assertToken(M.OP, "OP", 18);
+        _assertToken(M.BNB, "WBNB", 18);
+        _assertToken(M.SUI, "SUI", 9);
+    }
+
+    function _assertWrapped(address token, uint16 chain, bytes32 source) internal view {
+        ITokenBridgeProbe bridge = ITokenBridgeProbe(M.WORMHOLE_TOKEN_BRIDGE);
+        assertEq(bridge.wrappedAsset(chain, source), token, IERC20Metadata(token).symbol());
+        assertTrue(bridge.isWrappedAsset(token), IERC20Metadata(token).symbol());
+    }
+
+    /// @dev Every Wormhole copy on the list is the one the bridge deployed for its source token, by the bridge's own
+    ///      registry, with the source written out here: a Binance-Peg BEP-20's address on BNB Chain (Wormhole chain
+    ///      4), a Solana mint (chain 1), Avalanche's WAVAX (chain 6), Algorand's ALGO (chain 8, asset 0), Aptos's APT
+    ///      (chain 22, the hash of its coin type), Base's AERO (chain 30), Optimism's OP (chain 24), BNB Chain's WBNB
+    ///      (chain 4), Sui's SUI (chain 21, its CoinMetadata object) and Sei's usei (chain 32, its keccak256 with the
+    ///      first byte set to 1).
+    function testFork_theWormholeCopiesAreTheBridges() public view {
+        assertEq(M.WORMHOLE_TOKEN_BRIDGE.codehash, WORMHOLE_BRIDGE_PROXY_CODEHASH);
+        _assertWrapped(M.SOL, 1, 0x069b8857feab8184fb687f634618c035dac439dc1aeb3b5598a0f00000000001); // SOL from Solana
+        _assertWrapped(M.XRP, 4, 0x0000000000000000000000001d2f0da169ceb9fc7b3144628db156f3f6c60dbe); // XRP from BNB Chain
+        _assertWrapped(M.ADA, 4, 0x0000000000000000000000003ee2200efb3400fabb9aacf31297cbdd1d435d47); // ADA from BNB Chain
+        _assertWrapped(M.LTC, 4, 0x0000000000000000000000004338665cbb7b2485a8855a139b75d5e34ab0db94); // LTC from BNB Chain
+        _assertWrapped(M.AVAX, 6, 0x000000000000000000000000b31f66aa3c1e785363f0875a1b74e27b85fd66c7); // AVAX from Avalanche
+        _assertWrapped(M.DOT, 4, 0x0000000000000000000000007083609fce4d1d8dc0c979aab8c869ea2c873402); // DOT from BNB Chain
+        _assertWrapped(M.JUP, 1, 0x0479d9c7cc1035de7211f99eb48c09d70b2bdf5bdf9e2e56b8a1fbb5a2ea3327); // JUP from Solana
+        _assertWrapped(M.ALGO, 8, 0x0000000000000000000000000000000000000000000000000000000000000000); // ALGO from Algorand
+        _assertWrapped(M.ATOM, 4, 0x0000000000000000000000000eb3a705fc54725037cc9e008bdede697f62f335); // ATOM from BNB Chain
+        _assertWrapped(M.AERO, 30, 0x000000000000000000000000940181a94a35a4569e4529a3cdfb74e38fd98631); // AERO from Base
+        _assertWrapped(M.APT, 22, 0xa867703f5395cb2965feb7ebff5cdf39b771fc6156085da3ae4147a00be91b38); // APT from Aptos
+        _assertWrapped(M.PYTH_TOKEN, 1, 0xf5edec8471c75624ebc4079a634326d96a689e6157d79abe8f5a6f94472853bc); // PYTH from Solana
+        _assertWrapped(M.OP, 24, 0x0000000000000000000000004200000000000000000000000000000000000042); // OP from Optimism
+        _assertWrapped(M.BNB, 4, 0x000000000000000000000000bb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c); // WBNB from BNB Chain
+        _assertWrapped(M.SUI, 21, 0x9258181f5ceac8dbffb7030890243caed69a9599d2886d957a9cb7656af3bdb3); // SUI from Sui
+    }
+
+    /// @dev Every entry, as the listing script builds it, listed on a fresh factory, which records each token's
+    ///      on-chain decimals.
+    function _listOnAFreshFactory(address[] memory list) internal {
+        WeightedIndexFactory factory = new WeightedIndexFactory(address(this), address(0));
+        for (uint256 i = 0; i < list.length; ++i) {
+            factory.proposeListing(list[i]);
+        }
+        vm.warp(block.timestamp + factory.LISTING_DELAY());
+        for (uint256 i = 0; i < list.length; ++i) {
+            factory.executeListing(list[i]);
+            assertTrue(factory.isWhitelisted(list[i]));
+            assertEq(factory.decimalsOf(list[i]), IERC20Metadata(list[i]).decimals());
+        }
+    }
+
+    /// @dev Every wide entry lists on a fresh factory with its token's own decimals.
+    function testFork_wideWhitelistMatchesMainnet() public {
+        address[] memory list = new ConfigureWeighted().wideMainnetList();
+        assertEq(list.length, 76, "the 80 listed less the default four");
+        _listOnAFreshFactory(list);
+    }
+
+    /// @dev XA-13, CR-I35. The zap reads the pool manager off the router, so the pinned router has to name the pool
+    ///      manager the address book does, and both are pinned by their code hashes to the builds the zap was verified
+    ///      against: every Universal Router build answers `poolManager()` the same way.
+    function testFork_XA13_CRI35_uniswapContractsAgree() public view {
+        assertEq(IRouterImmutables(M.UNIVERSAL_ROUTER).poolManager(), M.POOL_MANAGER);
+        assertEq(M.UNIVERSAL_ROUTER.codehash, UNIVERSAL_ROUTER_CODEHASH, "the pinned router is the 2.0.0 build");
+        assertEq(M.POOL_MANAGER.codehash, POOL_MANAGER_CODEHASH, "and the PoolManager is the one it settles with");
+    }
+
+    /// @dev The V3 factory `CheckToken` reads depth from is Uniswap's own, by its code.
+    function testFork_theV3FactoryIsUniswaps() public view {
+        assertEq(M.UNISWAP_V3_FACTORY.codehash, UNISWAP_V3_FACTORY_CODEHASH);
+    }
+
+    function testFork_XA13_deployResolvesTheMainnetMarket() public {
+        DeployWeighted deployer = new DeployWeighted();
+        assertEq(deployer.resolveRouter(address(0)), M.UNIVERSAL_ROUTER);
+        assertEq(deployer.resolveStable("USDC", address(0), M.USDC), M.USDC);
+        assertEq(deployer.resolveStable("USDT", address(0), M.USDT), M.USDT);
+    }
+
+    /// @dev Every default entry, the four checked above by address, lists on a fresh factory.
+    function testFork_XA13_theDefaultListMatchesMainnet() public {
+        address[] memory list = new ConfigureWeighted().defaultMainnetList();
+        address[4] memory four = [M.WETH, M.WBTC, M.LINK, M.UNI];
+        assertEq(list.length, four.length);
+        for (uint256 i = 0; i < four.length; ++i) {
+            assertEq(list[i], four[i]);
+        }
+        _listOnAFreshFactory(list);
+    }
+}

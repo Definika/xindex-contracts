@@ -1,0 +1,158 @@
+# Xindex
+
+[![License: BUSL-1.1](https://img.shields.io/badge/License-BUSL--1.1-blue.svg)](LICENSE)
+
+This repository publishes Xindex's contracts: their source, tests, ABIs, deployment scripts and documentation. The
+team's internal design records, review working files and operator tooling are kept in a private repository, so links
+here to `design/`, `audit/`, `keeper/` or `ARCHITECTURE.md` do not resolve.
+
+Xindex is a protocol for index tokens on Ethereum and, since 2026-11-13, on BNB Chain: two deployments of the same
+contracts that share nothing, each holding its own chain's tokens
+([`design/2026-11-13-bnb-chain-deployment.md`](design/2026-11-13-bnb-chain-deployment.md)). A wallet the factory's
+owner approved creates an index of 2 to 100
+listed assets at weights it chooses, and anyone can mint, redeem and trade it. Each index is an ERC-20 fully backed in
+kind: minting deposits the basket and redeeming returns it. A permissionless auction brings an index back toward its
+weights. No contract reads a price, a feed or an oracle, for any of it.
+
+## How it works
+
+- **Create.** `WeightedIndexFactory.createIndex` deploys an index, a clone of `WeightedHub`, with its own name, symbol,
+  components and weights. They never change. Only a wallet the factory's owner approved can call it
+  (`setApprovedCreator`): no contract reads a price, so none can check the units a creator names against its weights,
+  and an index created off its weights loses that distance to whoever fills its auctions. The team creates on the
+  weights; a partner takes over an index by its creator role, which moves to any account.
+- **Mint and redeem.** `issue` takes each component in proportion to the shares minted, and `redeem` burns shares and
+  pays the components out. No oracle sits on either path, so nothing can block an exit. `redeemSkipping` exits around a
+  frozen component, which can be claimed later.
+- **Trade with stablecoins.** `IndexZap` mints with USDC or USDT and burns to USDC or USDT in one transaction,
+  through Uniswap's Universal Router (V3 and V4 pools); a USDC permit makes the mint one signature. The two stablecoins
+  are the only currencies, on each chain its own (the owner's call of 2026-11-18): no contract takes ether.
+  `BasketBuilder` does the same over several transactions for baskets too wide for one. `MintRequests` holds limit
+  orders anyone can fill.
+- **Rebalance.** Once an index's interval (7 to 91 days) has passed, anyone can start a rebalance. After 2 hours of
+  notice, a 4-hour auction lets any contract settle it. The executor names the units each component is to have, and
+  the index accepts them only if their weighted gain clears a bar that halves every twelve minutes. No price is read:
+  the bar falls until some executor finds the trade worth making, and competition between executors is what makes it
+  fair. One fill takes at most 20% of a component and at most doubles one, and never lowers the weighted product of
+  the units, a constant-weight pool's invariant. The owner or guardian may start a rebalance with a quote, their own
+  prices and a tolerance: it can only refuse a fill, and with it an executor bidding alone keeps at most the
+  tolerance of what it trades.
+- **Fees.** Creator and platform fees on mint and redeem, and an optional streaming fee, all paid in new shares. No fee
+  moves a component.
+
+```
+                  createIndex(name, symbol, [{token, weight, units}, ...], params)
+   creator ──────────────────────────────────► WeightedIndexFactory ──CREATE2 clone───► WeightedHub (ERC-20)
+                                               │ listings                             │ holds the basket
+                                               │ (2-day delay), guardian,             │ issue / redeem in kind
+                                               │ registry                             │ redeemSkipping / claim
+                                                                                      │
+   anyone ── startRebalance(keepMask) ──────────────────────────────────────────────► │ 2 hours of notice
+   executor ── executeRebalance(newUnits, data) ────────────────────────────────────► │ gain ≥ bar(t), with a callback
+                                                                                      │
+   user ── mintWithToken(USDC) ──► IndexZap ── exactOutput swaps ──► Universal Router ─► V3 / V4
+        ◄─ burnToToken(USDT)  ───     │      ◄─ exactInput swaps  ──                  │
+                                      └──────── issue() / redeem() ───────────────────┘
+
+   requester ── requestMint(USDC, minShares) ──► MintRequests ◄── fill(id) ── anyone holding shares
+             ◄─ at least minShares ────────────   (escrow)    ── the USDC ──►
+```
+
+## Trust model
+
+- No upgrades, no pause, and no admin access to funds, to shares, or to an index's components and weights.
+- Nothing reads a price, so no feed and no price signer is trusted. A rebalance is judged on units: on its weights
+  an index cannot lose value to a fill, and off them a fill can take at most the index's distance from its weights.
+  Executors competing for that distance return it to the holders; a lone one keeps it.
+- The owner, a Safe that needs at least 3 signatures, lists assets behind a 2-day delay, approves which wallets may
+  create an index and sets fees for new indexes. The approval is read at creation only: it reaches no existing index.
+- The guardian can cancel a rebalance or route one around a frozen asset. It moves no funds, and the owner can replace
+  it through a 7-day delay it cannot block.
+
+Every index holds, for each component `i`, at all times:
+
+```
+token_i.balanceOf(index) >= floor(totalSupply × units_i × scale / 1e36) + totalClaims[token_i]
+```
+
+## Contracts
+
+| Contract | Role |
+|---|---|
+| [`WeightedIndexFactory`](src/WeightedIndexFactory.sol) | Lists assets, creates indexes, and holds the registry and the fee policy. |
+| [`WeightedHub`](src/WeightedHub.sol) | The index token: issue, redeem, claims, fees and rebalancing. |
+| [`WeightedMath`](src/WeightedMath.sol) | The rebalance settlement's arithmetic, shared by every index. |
+| [`IndexZap`](src/IndexZap.sol) | Mints with USDC or USDT and burns to USDC or USDT in one transaction. |
+| [`BasketBuilder`](src/BasketBuilder.sol) | The same over several transactions, for baskets of any size. |
+| [`MintRequests`](src/MintRequests.sol) | Limit orders in USDC or USDT, escrowed until filled, cancelled or expired. |
+| [`KeeperExecutor`](keeper/src/KeeperExecutor.sol) | The keeper bot's executor. It starts and fills auctions and holds no role. |
+
+## Deployments
+
+**Ethereum:** not deployed yet. Mainnet follows an external audit.
+
+**BNB Chain:** not deployed yet. Its address book, list and fork suite are built
+(`script/BnbChainAddresses.sol`, `test/fork/BnbChainAddresses.fork.t.sol`); it follows the same audit.
+
+**Sepolia** (testnet):
+
+| Contract | Address |
+|---|---|
+| WeightedIndexFactory | [`0x787139b915753F0CfFfa14708D1e665dCf5AA0bA`](https://sepolia.etherscan.io/address/0x787139b915753F0CfFfa14708D1e665dCf5AA0bA) |
+| WeightedHub (implementation) | [`0x3ae717ffeE17D3FAd861447703F31011eB8DC609`](https://sepolia.etherscan.io/address/0x3ae717ffeE17D3FAd861447703F31011eB8DC609) |
+| IndexZap (redeployed alone on 2026-11-03 from `70ffa6f`, with the ether and permit-mint entry points, which this build has withdrawn but for the permits) | [`0xa0CD6C2DB622d28F350423119cAab2C331b759ff`](https://sepolia.etherscan.io/address/0xa0CD6C2DB622d28F350423119cAab2C331b759ff) |
+| BasketBuilder | [`0xa4AB1233D1Eb2ddcA77C27579A8cB41156452E13`](https://sepolia.etherscan.io/address/0xa4AB1233D1Eb2ddcA77C27579A8cB41156452E13) |
+| MintRequests | [`0x5b092e8A8ab29A12e2D91bE96C307759B2a12b81`](https://sepolia.etherscan.io/address/0x5b092e8A8ab29A12e2D91bE96C307759B2a12b81) |
+
+The test tokens, the owner and guardian, and how to use them are in [docs/deployment.md](docs/deployment.md).
+
+## Getting started
+
+Requires [Foundry](https://book.getfoundry.sh/getting-started/installation).
+
+```bash
+git clone --recurse-submodules https://github.com/Definika/xindex-contracts.git
+cd xindex
+forge build
+forge test
+```
+
+Coverage, fork tests against mainnet, static analysis and the keeper's tests are in
+[docs/development.md](docs/development.md).
+
+## Repository structure
+
+```
+src/                 the protocol's contracts, their interfaces and libraries
+test/                unit, fuzz, invariant and regression tests; test/fork/ runs against mainnet
+script/              deployment, listing and token-check scripts, and the Sepolia test market
+abi/                 the ABIs apps decode with
+keeper/              the auction keeper: a bot, its executor contract and the restock service
+docs/                integration, deployment and development guides
+design/              design records
+audit/               review reports
+```
+
+## Documentation
+
+- [Integration](docs/integration.md): how each flow works and what an app must get right.
+- [Known limitations](docs/known-limitations.md): what the contracts do not protect against.
+- [Assets](docs/assets.md): the listing policy, the asset list and the labels an app must show.
+- [Design decisions](docs/design.md), and what is not built yet.
+- [Deployment](docs/deployment.md): deploying, operating, and the Sepolia test deployment.
+- [Development](docs/development.md): building, testing and CI.
+- [Keeper](keeper/README.md): running the auction keeper.
+- [Version history](docs/history.md).
+
+## Security
+
+Xindex has been reviewed internally and red-teamed, and every finding is fixed or documented. It has not been audited
+externally yet; that comes before any mainnet deployment. See [SECURITY.md](SECURITY.md) for the reviews and for how to
+report a vulnerability.
+
+## License
+
+Business Source License 1.1, see [LICENSE](LICENSE): non-production use is free, running the keeper against our
+deployments and integrating with them is granted, and the code becomes MIT on 2030-10-28. The interfaces under
+`src/interfaces` are MIT now. Files copied from Wormhole and Uniswap keep their own licenses, listed in
+[NOTICE](NOTICE).
